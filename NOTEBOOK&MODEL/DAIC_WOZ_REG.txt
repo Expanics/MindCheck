@@ -1,0 +1,2971 @@
+!pip install transformers torch scikit-learn wordcloud matplotlib seaborn pandas tqdm -q
+
+import os
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
+# warnings config
+import warnings
+warnings.filterwarnings('ignore')
+
+import nltk
+nltk.download('wordnet')
+nltk.download('omw-1.4')
+nltk.download('stopwords')   # ADDED
+nltk.download('punkt')       # ADDED
+nltk.download('punkt_tab')   # ADDED
+
+import os
+import re
+import time
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+import seaborn as sns
+from collections import Counter
+from tqdm import tqdm
+
+# NLP
+from wordcloud import WordCloud
+from nltk.stem import WordNetLemmatizer
+from nltk.corpus import stopwords
+
+# Sklearn
+from sklearn.model_selection import train_test_split, KFold, cross_val_score
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import Ridge
+from sklearn.metrics import (
+    mean_absolute_error, mean_squared_error, r2_score
+)
+from sklearn.pipeline import Pipeline
+
+# Deep Learning
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+from transformers import BertTokenizer, BertModel, get_linear_schedule_with_warmup
+
+# Reproducibility — LENGKAP untuk GPU
+SEED = 42
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+torch.cuda.manual_seed(SEED)
+torch.cuda.manual_seed_all(SEED)
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+
+DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f"Using device: {DEVICE}")
+print(f"PyTorch version: {torch.__version__}")
+
+begin = time.time()
+
+from google.colab import drive
+drive.mount('/content/drive')
+
+import os
+
+zip_path    = "/content/drive/MyDrive/dataset/daic-woz.zip"
+extract_path = "./dataset"
+
+if os.path.exists(zip_path):
+    print(f"📦 Unzipping {zip_path}...")
+    !unzip -q -o {zip_path} -d {extract_path}
+    print("✅ Dataset berhasil diekstrak!")
+else:
+    print(f"❌ File tidak ditemukan: '{zip_path}'")
+    print("   Pastikan file sudah diunggah ke Google Drive.")
+
+DATA_DIR = "/content/dataset"
+LABELS_PATH = os.path.join(DATA_DIR, "labels.csv")
+
+IGNORE_IDS = set()  # Kosongkan dulu, biarkan fungsi load yang handle missing files
+
+print(f"Dataset path: {DATA_DIR}")
+print(f"Labels path: {LABELS_PATH}")
+
+label_df = pd.read_csv(LABELS_PATH)
+label_df.head(5)
+
+print("Shape:", label_df.shape)
+print("Columns:", label_df.columns.tolist())
+
+# cek column PHQ8
+phq8_items = [col for col in label_df.columns if col.startswith('PHQ8_')]
+print("PHQ-8 item columns:", phq8_items)
+
+# Rename kolom agar konsisten di seluruh notebook
+label_df = label_df.rename(columns={
+    'Participant': 'Participant_ID',
+    'Depression_severity': 'PHQ8_Score',
+    'Depression_label': 'label'
+})
+
+#define target
+label_df['phq8_target'] = label_df['PHQ8_Score']
+
+# NONVERBAL_TAGS = ['laugh', 'sigh', 'cough', 'breath', 'sniff', 'groan', 'pause', 'um', 'uh']
+
+# def extract_nonverbal_features(raw_utterances):
+#     features = {f'nv_{tag}': 0 for tag in NONVERBAL_TAGS}
+#     features['nv_total'] = 0
+#     for utt in raw_utterances:
+#         utt_str = str(utt).lower()
+#         for tag in re.findall(r'<([^>]+)>', utt_str):
+#             tag_clean = tag.strip().split()[0]
+#             for known_tag in NONVERBAL_TAGS:
+#                 if known_tag in tag_clean:
+#                     features[f'nv_{known_tag}'] += 1
+#                     features['nv_total'] += 1
+#                     break
+#     all_text = ' '.join(str(u) for u in raw_utterances)
+#     features['filler_count'] = len(re.findall(r'\b(um|uh|uhm|hmm|hm)\b', all_text.lower()))
+#     return features
+
+# def load_participant_transcripts(data_dir, ignore_ids=set()):
+#     records = []
+#     participant_folders = sorted([
+#         f for f in os.listdir(data_dir)
+#         if os.path.isdir(os.path.join(data_dir, f)) and f.isdigit()
+#     ], key=lambda x: int(x))
+#     print(f"Total folder ditemukan: {len(participant_folders)}")
+
+#     for pid_str in tqdm(participant_folders, desc="Loading transcripts"):
+#         pid = int(pid_str)
+#         if pid in ignore_ids:
+#             continue
+#         transcript_path = os.path.join(data_dir, pid_str, f"{pid_str}_TRANSCRIPT.csv")
+#         if not os.path.exists(transcript_path):
+#             continue
+#         try:
+#             df = pd.read_csv(transcript_path, sep='\t')
+#         except Exception:
+#             try:
+#                 df = pd.read_csv(transcript_path, sep=',')
+#             except Exception as e:
+#                 print(f"⚠️ Skip {pid_str}: {e}")
+#                 continue
+
+#         part_df  = df[df['speaker'] == 'Participant'].copy()
+#         raw_utts = part_df['value'].dropna().tolist()
+#         nv_feats = extract_nonverbal_features(raw_utts)
+
+#         noise_patterns = ['<synch>', '<sync>', 'scrubbed_entry', '<laugh>',
+#                           '<sigh>', '[', ']', '(', ')']
+#         def is_valid_utterance(text):
+#             return not any(p in str(text).lower() for p in noise_patterns)
+
+#         part_df = part_df[part_df['value'].apply(is_valid_utterance)]
+#         if len(part_df) == 0:
+#             continue
+
+#         full_text = ' '.join(part_df['value'].dropna().astype(str).tolist())
+#         record = {
+#             'Participant_ID': pid,
+#             'text': full_text,
+#             'utterance_count': len(part_df),
+#             'word_count': len(full_text.split())
+#         }
+#         record.update(nv_feats)
+#         records.append(record)
+
+#     return pd.DataFrame(records)
+
+NONVERBAL_TAGS = ['laugh', 'sigh', 'cough', 'breath', 'sniff', 'groan', 'pause', 'um', 'uh']
+
+def extract_nonverbal_features(raw_utterances):
+    features = {f'nv_{tag}': 0 for tag in NONVERBAL_TAGS}
+    features['nv_total'] = 0
+    for utt in raw_utterances:
+        utt_str = str(utt).lower()
+        for tag in re.findall(r'<([^>]+)>', utt_str):
+            tag_clean = tag.strip().split()[0]
+            for known_tag in NONVERBAL_TAGS:
+                if known_tag in tag_clean:
+                    features[f'nv_{known_tag}'] += 1
+                    features['nv_total'] += 1
+                    break
+    all_text = ' '.join(str(u) for u in raw_utterances)
+    features['filler_count'] = len(re.findall(r'\b(um|uh|uhm|hmm|hm)\b', all_text.lower()))
+    return features
+
+def load_participant_transcripts(data_dir, ignore_ids=set()):
+    records = []
+    participant_folders = sorted([
+        f for f in os.listdir(data_dir)
+        if os.path.isdir(os.path.join(data_dir, f)) and f.isdigit()
+    ], key=lambda x: int(x))
+    print(f"Total folder ditemukan: {len(participant_folders)}")
+
+    for pid_str in tqdm(participant_folders, desc="Loading transcripts"):
+        pid = int(pid_str)
+        if pid in ignore_ids:
+            continue
+        transcript_path = os.path.join(data_dir, pid_str, f"{pid_str}_TRANSCRIPT.csv")
+        if not os.path.exists(transcript_path):
+            continue
+        try:
+            df = pd.read_csv(transcript_path, sep='\t')
+        except Exception:
+            try:
+                df = pd.read_csv(transcript_path, sep=',')
+            except Exception as e:
+                print(f"⚠️ Skip {pid_str}: {e}")
+                continue
+
+        part_df  = df[df['speaker'] == 'Participant'].copy()
+        raw_utts = part_df['value'].dropna().tolist()
+        nv_feats = extract_nonverbal_features(raw_utts)
+
+        # DIGANTI: buang hanya utterance yang seluruhnya tag, bukan yang mengandung tag
+        verbal_utts = [
+            u for u in raw_utts
+            if not re.match(r'^\s*<.*>\s*$', str(u), re.IGNORECASE)
+            and 'scrubbed_entry' not in str(u).lower()
+        ]
+        # DIGANTI: strip inline tags dari utterance yang tersisa
+        verbal_utts = [re.sub(r'<[^>]+>', '', str(u)).strip() for u in verbal_utts]
+        verbal_utts = [u for u in verbal_utts if len(u) > 0]
+
+        if len(verbal_utts) == 0:
+            continue
+
+        full_text = ' '.join(verbal_utts)
+        record = {
+            'Participant_ID': pid,
+            'text': full_text,
+            'utterance_count': len(verbal_utts),
+            'word_count': len(full_text.split())
+        }
+        record.update(nv_feats)
+        records.append(record)
+
+    return pd.DataFrame(records)
+
+transcripts_df = load_participant_transcripts(DATA_DIR, ignore_ids=IGNORE_IDS)
+print(transcripts_df.columns.tolist())  # harus sudah ada nv_*
+
+# Load semua transcript
+transcripts_df = load_participant_transcripts(DATA_DIR, ignore_ids=IGNORE_IDS)
+print(f"Berhasil load {len(transcripts_df)} participant transcripts")
+transcripts_df.head()
+
+df = pd.merge(
+    transcripts_df,
+    label_df[['Participant_ID', 'PHQ8_Score', 'phq8_target', 'label', 'gender', 'split']],
+    on='Participant_ID',
+    how='inner'
+)
+
+print(f"Dataset setelah merge: {df.shape}")
+print(f"\nDistribusi label:")
+print(df['label'].value_counts())
+print(f"\nDistribusi split:")
+print(df['split'].value_counts())
+df.head()
+
+NONVERBAL_TAGS = ['laugh', 'sigh', 'cough', 'breath', 'sniff', 'groan', 'pause', 'um', 'uh']
+
+def extract_nonverbal_features(raw_utterances):
+    features = {f'nv_{tag}': 0 for tag in NONVERBAL_TAGS}
+    features['nv_total'] = 0
+    for utt in raw_utterances:
+        utt_str = str(utt).lower()
+        for tag in re.findall(r'<([^>]+)>', utt_str):
+            tag_clean = tag.strip().split()[0]
+            for known_tag in NONVERBAL_TAGS:
+                if known_tag in tag_clean:
+                    features[f'nv_{known_tag}'] += 1
+                    features['nv_total'] += 1
+                    break
+    all_text = ' '.join(str(u) for u in raw_utterances)
+    features['filler_count'] = len(re.findall(r'\b(um|uh|uhm|hmm|hm)\b', all_text.lower()))
+    return features
+
+def load_participant_transcripts(data_dir, ignore_ids=set()):
+    records = []
+    participant_folders = sorted([
+        f for f in os.listdir(data_dir)
+        if os.path.isdir(os.path.join(data_dir, f)) and f.isdigit()
+    ], key=lambda x: int(x))
+    print(f"Total folder ditemukan: {len(participant_folders)}")
+
+    for pid_str in tqdm(participant_folders, desc="Loading transcripts"):
+        pid = int(pid_str)
+        if pid in ignore_ids:
+            continue
+
+        transcript_path = os.path.join(data_dir, pid_str, f"{pid_str}_TRANSCRIPT.csv")
+        if not os.path.exists(transcript_path):
+            continue
+
+        try:
+            df = pd.read_csv(transcript_path, sep='\t')
+        except Exception:
+            try:
+                df = pd.read_csv(transcript_path, sep=',')
+            except Exception as e:
+                print(f"⚠️ Skip {pid_str}: {e}")
+                continue
+
+        part_df = df[df['speaker'] == 'Participant'].copy()
+
+        # --- TAMBAHAN: extract non-verbal dari raw utterances dulu ---
+        raw_utts = part_df['value'].dropna().tolist()
+        nv_feats = extract_nonverbal_features(raw_utts)
+        # ------------------------------------------------------------
+
+        # filter noise seperti sebelumnya
+        noise_patterns = ['<synch>', '<sync>', 'scrubbed_entry', '<laugh>',
+                         '<sigh>', '[', ']', '(', ')']
+        def is_valid_utterance(text):
+            text_lower = str(text).lower()
+            return not any(p in text_lower for p in noise_patterns)
+
+        part_df = part_df[part_df['value'].apply(is_valid_utterance)]
+        if len(part_df) == 0:
+            continue
+
+        full_text = ' '.join(part_df['value'].dropna().astype(str).tolist())
+
+        record = {
+            'Participant_ID': pid,
+            'text': full_text,
+            'utterance_count': len(part_df),
+            'word_count': len(full_text.split())
+        }
+        record.update(nv_feats)  # gabungkan non-verbal ke record
+        records.append(record)
+
+    return pd.DataFrame(records)
+
+SLANG_DICT = {
+    # ── yang sudah ada ──────────────────────────────────────────────
+    "gonna": "going to",
+    "wanna": "want to",
+    "gotta": "got to",
+    "kinda": "kind of",
+    "sorta": "sort of",
+    "lotta": "a lot of",
+    "hafta": "have to",
+    "dunno": "do not know",
+    "ain't": "is not",
+    "cannot": "can not",
+    "wouldn't": "would not",
+    "couldn't": "could not",
+    "shouldn't": "should not",
+    "didn't": "did not",
+    "doesn't": "does not",
+    "don't": "do not",
+    "wasn't": "was not",
+    "weren't": "were not",
+    "haven't": "have not",
+    "hasn't": "has not",
+    "hadn't": "had not",
+    "won't": "will not",
+    "i'm": "i am",
+    "i've": "i have",
+    "i'll": "i will",
+    "i'd": "i would",
+    "it's": "it is",
+    "that's": "that is",
+    "there's": "there is",
+    "they're": "they are",
+    "they've": "they have",
+    "we're": "we are",
+    "we've": "we have",
+    "you're": "you are",
+    "you've": "you have",
+    "he's": "he is",
+    "she's": "she is",
+
+    # ── contractions yang belum ada ──────────────────────────────────
+    "it'd": "it would",
+    "it'll": "it will",
+    "that'd": "that would",
+    "that'll": "that will",
+    "who's": "who is",
+    "who'd": "who would",
+    "who'll": "who will",
+    "what's": "what is",
+    "what'd": "what did",
+    "what'll": "what will",
+    "where's": "where is",
+    "when's": "when is",
+    "how's": "how is",
+    "how'd": "how did",
+    "why's": "why is",
+    "you'd": "you would",
+    "you'll": "you will",
+    "we'd": "we would",
+    "we'll": "we will",
+    "he'd": "he would",
+    "he'll": "he will",
+    "she'd": "she would",
+    "she'll": "she will",
+    "they'd": "they would",
+    "they'll": "they will",
+    "let's": "let us",
+    "there'd": "there would",
+    "there'll": "there will",
+    "here's": "here is",
+    "could've": "could have",
+    "would've": "would have",
+    "should've": "should have",
+    "might've": "might have",
+    "must've": "must have",
+    "i'm not": "i am not",
+    "aren't": "are not",
+    "needn't": "need not",
+    "mightn't": "might not",
+    "mustn't": "must not",
+    "daren't": "dare not",
+
+    # ── casual speech / reduction (khas speech transcript) ───────────
+    "tryna": "trying to",
+    "finna": "fixing to",        # Southern US, "about to"
+    "lemme": "let me",
+    "gimme": "give me",
+    "gotcha": "got you",
+    "getcha": "get you",
+    "betcha": "bet you",
+    "whatcha": "what are you",
+    "watcha": "what are you",
+    "ya": "you",
+    "yep": "yes",
+    "yup": "yes",
+    "nope": "no",
+    "nah": "no",
+    "yeah": "yes",
+    "yea": "yes",
+    "cause": "because",
+    "'cause": "because",
+    "cuz": "because",
+    "cos": "because",
+    "'bout": "about",
+    "bout": "about",
+    "'til": "until",
+    "til": "until",
+    "em": "them",
+    "'em": "them",
+    "an'": "and",
+    "n'": "and",
+    "o'": "of",
+    "ma": "my",                  # "ma family"
+    "hafta": "have to",
+    "oughta": "ought to",
+    "useta": "used to",
+    "supposta": "supposed to",
+    "sposta": "supposed to",
+    "woulda": "would have",
+    "coulda": "could have",
+    "shoulda": "should have",
+    "mighta": "might have",
+    "musta": "must have",
+
+    # ── filler / disfluency yang sering muncul di clinical interview ─
+    "y'know": "you know",
+    "ya know": "you know",
+    "y'all": "you all",
+    "c'mon": "come on",
+    "c'mere": "come here",
+    "somethin'": "something",
+    "nothin'": "nothing",
+    "everythin'": "everything",
+    "anythin'": "anything",
+    "somethin": "something",
+    "nothin": "nothing",
+    "everythin": "everything",
+    "anythin": "anything",
+    "doin'": "doing",
+    "goin'": "going",
+    "feelin'": "feeling",
+    "thinkin'": "thinking",
+    "talkin'": "talking",
+    "havin'": "having",
+    "bein'": "being",
+    "gettin'": "getting",
+    "puttin'": "putting",
+    "tryin'": "trying",
+    "comin'": "coming",
+    "workin'": "working",
+    "sleepin'": "sleeping",
+    "eatin'": "eating",
+    "drinkin'": "drinking",
+    "livin'": "living",
+    "lookin'": "looking",
+    "runnin'": "running",
+    "walkin'": "walking",
+
+    # ── mental health / mood context (khas DAIC-WoZ) ─────────────────
+    "prolly": "probably",
+    "prob": "probably",
+    "probs": "probably",
+    "def": "definitely",
+    "defo": "definitely",
+    "rly": "really",
+    "rlly": "really",
+    "tbh": "to be honest",
+    "idk": "i do not know",
+    "idc": "i do not care",
+    "imo": "in my opinion",
+    "imho": "in my honest opinion",
+    "lol": "laughing",           # sering muncul di transcript sebagai marker
+    "haha": "laughing",
+    "hm": "hmm",
+    "uh-huh": "yes",
+    "mm-hmm": "yes",
+    "uh": "",                    # disfluency filler → hapus
+    "um": "",
+    "uh huh": "yes",
+}
+
+print(f"Total slang entries: {len(SLANG_DICT)}")
+print("Contoh:", list(SLANG_DICT.items())[:5])
+
+# # ADDED: Inisialisasi lemmatizer dan stopword list
+# lemmatizer = WordNetLemmatizer()
+
+# STOP_WORDS = set(stopwords.words('english'))
+
+# # Kata klinis depresi — keluarkan dari stopwords supaya tidak ikut kebuang
+# DEPRESSION_KEYWORDS = {
+#     'no', 'not', 'never', 'nothing', 'nobody', 'none', 'nor',
+#     'neither', 'cannot', 'cant', 'dont', 'doesnt', 'didnt',
+#     'wont', 'wouldnt', 'shouldnt', 'couldnt', 'havent', 'hasnt',
+#     'hadnt', 'wasnt', 'werent', 'isnt', 'arent',
+#     'empty', 'hopeless', 'worthless', 'tired', 'sad', 'lonely',
+#     'anxious', 'numb', 'fail', 'useless', 'burden'
+# }
+# STOP_WORDS -= DEPRESSION_KEYWORDS
+
+# # Filler words transcript — tambahkan ke stopwords karena noise
+# FILLER_WORDS = {'uh', 'um', 'uhm', 'hmm', 'hm', 'like', 'okay', 'ok', 'yeah', 'yep'}
+# STOP_WORDS |= FILLER_WORDS
+
+# print(f"Total stopwords aktif: {len(STOP_WORDS)}")
+# print(f"Depression keywords dikecualikan: {DEPRESSION_KEYWORDS}")
+
+# Inisialisasi lemmatizer dan stopword list
+lemmatizer = WordNetLemmatizer()
+
+STOP_WORDS = set(stopwords.words('english'))
+
+# Filler words transcript — tambahkan ke stopwords karena noise
+FILLER_WORDS = {'uh', 'um', 'uhm', 'hmm', 'hm', 'like', 'okay', 'ok', 'yeah', 'yep'}
+STOP_WORDS |= FILLER_WORDS
+
+print(f"Total stopwords aktif: {len(STOP_WORDS)}")
+
+#fungsi untuk ganti kata slang dengan salng_dict yang sudah dibuat
+def normalize_slang(text, slang_dict):
+
+    # Buat regex pattern dari keys slang dict (escape karakter khusus)
+    pattern = re.compile(
+        r'\b(' + '|'.join(map(re.escape, slang_dict.keys())) + r')\b',
+        re.IGNORECASE
+    )
+    return pattern.sub(lambda m: slang_dict.get(m.group().lower(), m.group()), text)
+
+def clean_text(text, slang_dict=None, remove_stopwords=True, lemmatize=True):
+
+    text = str(text).lower()
+
+    # Hapus marker sinkronisasi dan tags
+    text = re.sub(r'<[^>]+>', ' ', text)
+    text = re.sub(r'\[.*?\]', ' ', text)
+    text = re.sub(r'\(.*?\)', ' ', text)
+    text = re.sub(r'scrubbed_entry', ' ', text)
+
+    # Normalisasi slang
+    if slang_dict:
+        text = normalize_slang(text, slang_dict)
+
+    # Hapus karakter khusus
+    text = re.sub(r"[^a-z0-9\s']", ' ', text)
+
+    # Hapus standalone apostrophe
+    text = re.sub(r"(?<![a-z])'|'(?![a-z])", ' ', text)
+
+    # Normalize spasi
+    text = re.sub(r'\s+', ' ', text).strip()
+
+    # Tokenisasi
+    tokens = text.split()
+
+    # ADDED: Stopword removal
+    if remove_stopwords:
+        tokens = [t for t in tokens if t not in STOP_WORDS and len(t) > 1]
+
+    # ADDED: Lemmatisasi
+    if lemmatize:
+        tokens = [lemmatizer.lemmatize(t) for t in tokens]
+
+    return ' '.join(tokens)
+
+df['text_clean'] = df['text'].apply(lambda x: clean_text(x, SLANG_DICT))
+
+print("Contoh teks sebelum preprocessing:")
+print(df['text'].iloc[0][:200])
+print("\nSetelah preprocessing (slang + stopwords + lemma):")
+print(df['text_clean'].iloc[0][:200])
+
+# ADDED: cek reduksi kata
+df['word_count_raw'] = df['text'].apply(lambda x: len(str(x).split()))
+df['word_count_clean_temp'] = df['text_clean'].apply(lambda x: len(x.split()))
+reduction = (1 - df['word_count_clean_temp'] / df['word_count_raw']).mean() * 100
+print(f"\nRata-rata reduksi kata: {reduction:.1f}%")
+
+# Cek data setelah cleaning
+df['word_count_clean'] = df['text_clean'].apply(lambda x: len(x.split()))
+
+# Filter participant dengan teks terlalu pendek (mungkin ada masalah data)
+MIN_WORDS = 20
+df_filtered = df[df['word_count_clean'] >= MIN_WORDS].copy()
+print(f"Data setelah filter min {MIN_WORDS} kata: {len(df_filtered)} dari {len(df)} participant")
+print(f"Distribusi label: {df_filtered['label'].value_counts().to_dict()}")
+
+# Update df utama
+df = df_filtered.reset_index(drop=True)
+
+# ── Length Features ──────────────────────────────────────────────────
+df['avg_utt_len']      = df['word_count'] / (df['utterance_count'] + 1)
+df['response_brevity'] = (df['utterance_count'] < 50).astype(int)
+
+LENGTH_COLS = ['word_count', 'utterance_count', 'avg_utt_len', 'response_brevity']
+print(df[LENGTH_COLS].head())
+
+# ── Lexical Sentiment Features ───────────────────────────────────────
+NEGATIVE_WORDS = {'hopeless','worthless','empty','tired','sad','lonely',
+                  'fail','useless','burden','numb','anxious','hate'}
+POSITIVE_WORDS = {'happy','good','fine','great','better','enjoy',
+                  'love','hope','okay','well','improving'}
+
+def lexical_features(text):
+    words = set(str(text).lower().split())
+    neg   = len(words & NEGATIVE_WORDS)
+    pos   = len(words & POSITIVE_WORDS)
+    total = len(words) + 1
+    return {
+        'neg_ratio'    : neg / total,
+        'pos_ratio'    : pos / total,
+        'sentiment_gap': (neg - pos) / total
+    }
+
+lex = df['text_clean'].apply(lexical_features).apply(pd.Series)
+df  = pd.concat([df, lex], axis=1)
+
+LEXICAL_COLS = ['neg_ratio', 'pos_ratio', 'sentiment_gap']
+print(df[LEXICAL_COLS].head())
+
+NV_FEATURE_COLS = [f'nv_{tag}' for tag in NONVERBAL_TAGS] + ['nv_total', 'filler_count']
+
+train_df = df[df['split'] == 'train'].copy().reset_index(drop=True)
+dev_df   = df[df['split'] == 'dev'].copy().reset_index(drop=True)
+
+X_train = train_df['text_clean'].values
+y_train = train_df['phq8_target'].values
+X_test  = dev_df['text_clean'].values
+y_test  = dev_df['phq8_target'].values
+
+nv_train = train_df[NV_FEATURE_COLS].fillna(0).values.astype(np.float32)
+nv_test  = dev_df[NV_FEATURE_COLS].fillna(0).values.astype(np.float32)
+
+# normalize non-verbal features
+from sklearn.preprocessing import StandardScaler
+nv_scaler = StandardScaler()
+nv_train  = nv_scaler.fit_transform(nv_train)
+nv_test   = nv_scaler.transform(nv_test)
+
+print(f"Train size: {len(X_train)} | Dev size: {len(X_test)}")
+print(f"Train target — mean: {y_train.mean():.2f}, std: {y_train.std():.2f}")
+print(f"Dev   target — mean: {y_test.mean():.2f},  std: {y_test.std():.2f}")
+
+# ── Apply extra features ke train_df & dev_df ────────────────────────
+extra_cols = LENGTH_COLS + LEXICAL_COLS
+
+for col in extra_cols:
+    train_df[col] = df.loc[df['split'] == 'train', col].values
+    dev_df[col]   = df.loc[df['split'] == 'dev', col].values
+
+ALL_EXTRA_COLS = NV_FEATURE_COLS + LENGTH_COLS + LEXICAL_COLS
+
+extra_scaler = StandardScaler()
+nv_train = extra_scaler.fit_transform(train_df[ALL_EXTRA_COLS].fillna(0))
+nv_test  = extra_scaler.transform(dev_df[ALL_EXTRA_COLS].fillna(0))
+
+NV_SIZE = len(ALL_EXTRA_COLS)
+print(f"Total extra features: {NV_SIZE}")
+print(ALL_EXTRA_COLS)
+
+print("transcripts_df:", transcripts_df.columns.tolist())
+print("df:", df.columns.tolist())
+print("train_df:", train_df.columns.tolist())
+
+class DAICWOZDataset(Dataset):
+    def __init__(self, texts, labels, nv_features, tokenizer, max_len=512, head=256, tail=256):
+        self.texts       = texts
+        self.labels      = labels
+        self.nv_features = nv_features  # shape (N, len(NV_FEATURE_COLS))
+        self.tokenizer   = tokenizer
+        self.max_len     = max_len
+        self.head        = head
+        self.tail        = tail
+
+    def __len__(self):
+        return len(self.texts)
+
+    def __getitem__(self, idx):
+        text  = str(self.texts[idx])
+        label = float(self.labels[idx])
+
+        tokens = self.tokenizer(
+            text,
+            add_special_tokens=False,
+            return_attention_mask=False,
+            return_token_type_ids=False
+        )['input_ids']
+
+        max_body = self.max_len - 2
+        if len(tokens) > max_body:
+            head_len = min(self.head, max_body // 2)
+            tail_len = max_body - head_len
+            tokens   = tokens[:head_len] + tokens[-tail_len:]
+
+        tokens = [self.tokenizer.cls_token_id] + tokens + [self.tokenizer.sep_token_id]
+        if len(tokens) > self.max_len:
+            tokens = tokens[:self.max_len]
+
+        padding_len    = self.max_len - len(tokens)
+        attention_mask = [1] * len(tokens) + [0] * padding_len
+        tokens         = tokens + [self.tokenizer.pad_token_id] * padding_len
+
+        return {
+            'input_ids':      torch.tensor(tokens,                          dtype=torch.long),
+            'attention_mask': torch.tensor(attention_mask,                  dtype=torch.long),
+            'nv_features':    torch.tensor(self.nv_features[idx],           dtype=torch.float),
+            'labels':         torch.tensor(label,                           dtype=torch.float)
+        }
+
+from sklearn.svm import SVR
+from sklearn.ensemble import GradientBoostingRegressor
+from sklearn.decomposition import TruncatedSVD
+from sklearn.model_selection import GridSearchCV
+import scipy.sparse as sp
+
+# severity category helper (untuk post-processing prediksi)
+def severity_category(score):
+    if score <= 4:    return 'Minimal (0-4)'
+    elif score <= 9:  return 'Mild (5-9)'
+    elif score <= 14: return 'Moderate (10-14)'
+    elif score <= 19: return 'Mod-Severe (15-19)'
+    else:             return 'Severe (20-27)'
+
+all_results = []
+
+# Persiapan data
+train_df['text_baseline'] = train_df['text'].apply(lambda x: clean_text(x, slang_dict=None))
+dev_df['text_baseline']   = dev_df['text'].apply(lambda x: clean_text(x, slang_dict=None))
+
+y_train_base = train_df['phq8_target'].values
+y_dev_base   = dev_df['phq8_target'].values
+
+# TF-IDF features
+tfidf_base = TfidfVectorizer(ngram_range=(1, 2), max_features=5000, min_df=2, sublinear_tf=True)
+X_train_tfidf = tfidf_base.fit_transform(train_df['text_baseline'])
+X_dev_tfidf   = tfidf_base.transform(dev_df['text_baseline'])
+print(f"TF-IDF shape: {X_train_tfidf.shape}")
+
+# Non-verbal + extra features
+nv_scaler_base = StandardScaler()
+X_train_nv = nv_scaler_base.fit_transform(train_df[ALL_EXTRA_COLS].fillna(0))
+X_dev_nv   = nv_scaler_base.transform(dev_df[ALL_EXTRA_COLS].fillna(0))
+
+# Combined matrix
+X_train_combined = sp.hstack([X_train_tfidf, sp.csr_matrix(X_train_nv)])
+X_dev_combined   = sp.hstack([X_dev_tfidf,   sp.csr_matrix(X_dev_nv)])
+print(f"Combined shape: {X_train_combined.shape}")
+
+def evaluate_regressor(model, X_train, X_dev, y_train, y_dev, model_name='Model'):
+    model.fit(X_train, y_train)
+    preds = model.predict(X_dev)
+    preds_clipped = np.clip(preds, 0, 27)
+
+    mae  = mean_absolute_error(y_dev, preds_clipped)
+    rmse = mean_squared_error(y_dev, preds_clipped) ** 0.5
+
+    pred_categories = [severity_category(round(p)) for p in preds_clipped]
+    true_categories = [severity_category(int(s)) for s in y_dev]
+    category_accuracy = sum(p == t for p, t in zip(pred_categories, true_categories)) / len(y_dev)
+
+    print(f"\n{'='*60}")
+    print(f"  {model_name}")
+    print(f"{'='*60}")
+    print(f"  MAE  : {mae:.4f}")
+    print(f"  RMSE : {rmse:.4f}")
+    print(f"  Category Accuracy: {category_accuracy:.4f}")
+    print(f"  Pred range: [{preds_clipped.min():.1f}, {preds_clipped.max():.1f}]")
+    print(f"  True range: [{y_dev.min()}, {y_dev.max()}]")
+
+    return {'model': model_name, 'mae': mae, 'rmse': rmse, 'category_accuracy': category_accuracy}, model, preds_clipped
+
+### Load Model
+ALPHA_GRID = [0.1, 0.5, 1.0, 5.0, 10.0, 50.0]
+
+pipeline_ridge = Pipeline([
+    ('tfidf', TfidfVectorizer(ngram_range=(1, 2), max_features=5000, min_df=2, sublinear_tf=True)),
+    ('ridge', Ridge(alpha=1.0))
+])
+
+### Optimizer
+param_grid = {'ridge__alpha': ALPHA_GRID}
+gs_ridge = GridSearchCV(
+    pipeline_ridge, param_grid,
+    cv=5, scoring='neg_mean_absolute_error',
+    n_jobs=-1, verbose=0
+)
+gs_ridge.fit(train_df['text_baseline'], y_train_base)
+print(f"Best alpha : {gs_ridge.best_params_['ridge__alpha']}")
+print(f"Best CV MAE: {-gs_ridge.best_score_:.4f}")
+best_ridge = gs_ridge.best_estimator_
+
+### Train Loop
+m_ridge, _, pred_ridge = evaluate_regressor(
+    best_ridge,
+    train_df['text_baseline'], dev_df['text_baseline'],
+    y_train_base, y_dev_base,
+    model_name='TF-IDF + Ridge (tuned)'
+)
+all_results.append(m_ridge)
+
+### Load Model — SVR
+pipeline_svr = Pipeline([
+    ('tfidf',  TfidfVectorizer(ngram_range=(1, 2), max_features=5000, min_df=2, sublinear_tf=True)),
+    ('svd',    TruncatedSVD(n_components=100, random_state=SEED)),
+    ('scaler', StandardScaler()),
+    ('svr',    SVR(kernel='rbf', C=1.0, epsilon=1.0))
+])
+
+### Train Loop
+m_svr, _, pred_svr = evaluate_regressor(
+    pipeline_svr,
+    train_df['text_baseline'], dev_df['text_baseline'],
+    y_train_base, y_dev_base,
+    model_name='TF-IDF + SVD + SVR'
+)
+all_results.append(m_svr)
+
+### Load Model — Gradient Boosting
+pipeline_gbr = Pipeline([
+    ('tfidf', TfidfVectorizer(ngram_range=(1, 2), max_features=3000, min_df=2, sublinear_tf=True)),
+    ('svd',   TruncatedSVD(n_components=100, random_state=SEED)),
+    ('gbr',   GradientBoostingRegressor(n_estimators=200, learning_rate=0.05, max_depth=3, random_state=SEED))
+])
+
+### Train Loop
+m_gbr, _, pred_gbr = evaluate_regressor(
+    pipeline_gbr,
+    train_df['text_baseline'], dev_df['text_baseline'],
+    y_train_base, y_dev_base,
+    model_name='TF-IDF + SVD + GBR'
+)
+all_results.append(m_gbr)
+
+### Load Model — Combined Features
+ridge_combined = Ridge(alpha=5.0)
+
+### Train Loop
+m_comb, model_comb, pred_comb = evaluate_regressor(
+    ridge_combined,
+    X_train_combined, X_dev_combined,
+    y_train_base, y_dev_base,
+    model_name='TF-IDF + Non-Verbal + Ridge'
+)
+all_results.append(m_comb)
+
+### Evaluation
+results_df = pd.DataFrame(all_results).sort_values('mae')
+
+print("\n" + "="*65)
+print("MODEL COMPARISON — Dev Set")
+print("="*65)
+print(results_df.to_string(index=False, float_format='{:.4f}'.format))
+
+# Plot
+fig, axes = plt.subplots(1, 3, figsize=(16, 5))
+fig.suptitle('5.2 Baseline Regression — Model Comparison (Dev Set)', fontweight='bold')
+
+axes[0].barh(results_df['model'], results_df['mae'], color='#2196F3', alpha=0.85)
+axes[0].set_title('MAE (lower = better)')
+axes[0].axvline(x=3, color='red', linestyle='--', label='Target MAE ≤ 3')
+axes[0].legend()
+
+axes[1].barh(results_df['model'], results_df['rmse'], color='#FF9800', alpha=0.85)
+axes[1].set_title('RMSE (lower = better)')
+
+axes[2].barh(results_df['model'], results_df['category_accuracy'], color='#4CAF50', alpha=0.85)
+axes[2].set_title('Severity Category Accuracy')
+axes[2].axvline(x=0.5, color='red', linestyle='--', label='Random baseline')
+axes[2].legend()
+
+plt.tight_layout()
+plt.show()
+
+print(f"\n🏆 Best model: {results_df.iloc[0]['model']}")
+print(f"   MAE: {results_df.iloc[0]['mae']:.4f} | RMSE: {results_df.iloc[0]['rmse']:.4f}")
+
+print(f"Train size: {len(train_df)} | Dev size: {len(dev_df)}")
+print(f"Train target — mean: {y_train_base.mean():.2f}, std: {y_train_base.std():.2f}, min: {y_train_base.min()}, max: {y_train_base.max()}")
+print(f"Dev   target — mean: {y_dev_base.mean():.2f},  std: {y_dev_base.std():.2f},  min: {y_dev_base.min()},  max: {y_dev_base.max()}")
+
+# !pip install torch_geometric -q
+
+EPOCHS_GCN       = 200
+LR_GCN           = 1e-3
+WEIGHT_DECAY_GCN = 1e-4
+DROPOUT_GCN      = 0.2
+HIDDEN_GCN       = 64
+TOP_K_WORDS      = 250
+
+# from torch_geometric.nn import GCNConv
+
+# NV_SIZE = nv_train.shape[1]
+
+# class GCNRegressorModel(nn.Module):
+#     def __init__(self, in_channels, hidden_channels=64, nv_size=NV_SIZE, dropout=0.1):
+#         super().__init__()
+#         self.conv1     = GCNConv(in_channels, hidden_channels)
+#         self.conv2     = GCNConv(hidden_channels, hidden_channels)
+#         self.conv3     = GCNConv(hidden_channels, hidden_channels)
+#         self.bn1       = nn.BatchNorm1d(hidden_channels)
+#         self.bn2       = nn.BatchNorm1d(hidden_channels)
+#         self.bn3       = nn.BatchNorm1d(hidden_channels)
+#         self.dropout   = nn.Dropout(dropout)
+#         self.shared    = nn.Linear(hidden_channels + nv_size, 128)
+#         self.regressor = nn.Linear(128, 1)       # PHQ-8 score
+#         self.classifier = nn.Linear(128, 1)      # binary depression label
+
+#     def forward(self, x, edge_index, edge_weight, interview_mask, nv_features):
+#         x = F.relu(self.bn1(self.conv1(x, edge_index, edge_weight)))
+#         x = self.dropout(x)
+#         residual = x
+#         x = F.relu(self.bn2(self.conv2(x, edge_index, edge_weight)))
+#         x = self.dropout(x)
+#         x = F.relu(self.bn3(self.conv3(x, edge_index, edge_weight))) + residual
+#         x = x[interview_mask]
+#         x = F.relu(self.shared(torch.cat([x, nv_features], dim=1)))
+#         return self.regressor(x).squeeze(-1), self.classifier(x).squeeze(-1)
+
+# model_gcn = GCNRegressorModel(
+#     in_channels=vocab_size_gcn,
+#     hidden_channels=HIDDEN_GCN,
+#     nv_size=NV_SIZE,
+#     dropout=DROPOUT_GCN
+# ).to(DEVICE)
+
+# trainable = sum(p.numel() for p in model_gcn.parameters() if p.requires_grad)
+# print(f"NV_SIZE: {NV_SIZE}")
+# print(f"Trainable params: {trainable:,}")
+
+from torch_geometric.nn import GATConv
+
+NV_SIZE = nv_train.shape[1]
+
+class GATRegressorModel(nn.Module):
+    def __init__(self, in_channels, hidden_channels=64, nv_size=NV_SIZE, dropout=0.1, heads=4):
+        super().__init__()
+        self.conv1     = GATConv(in_channels,                    hidden_channels, heads=heads,   dropout=dropout)
+        self.conv2     = GATConv(hidden_channels * heads,        hidden_channels, heads=heads,   dropout=dropout)
+        self.conv3     = GATConv(hidden_channels * heads,        hidden_channels, heads=1,       dropout=dropout, concat=False)
+        self.bn1       = nn.BatchNorm1d(hidden_channels * heads)
+        self.bn2       = nn.BatchNorm1d(hidden_channels * heads)
+        self.bn3       = nn.BatchNorm1d(hidden_channels)
+        self.dropout   = nn.Dropout(dropout)
+        self.regressor = nn.Sequential(
+            nn.Linear(hidden_channels + nv_size, 128),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(128, 1)
+        )
+
+    def forward(self, x, edge_index, edge_weight, interview_mask, nv_features):
+        x = F.relu(self.bn1(self.conv1(x, edge_index)))
+        x = self.dropout(x)
+        residual = x
+        x = F.relu(self.bn2(self.conv2(x, edge_index)))
+        x = self.dropout(x)
+        x = F.relu(self.bn3(self.conv3(x, edge_index))) + residual[:, :64]
+        x = x[interview_mask]
+        x = torch.cat([x, nv_features], dim=1)
+        return self.regressor(x).squeeze(-1)
+
+model_gcn = GATRegressorModel(
+    in_channels=vocab_size_gcn,
+    hidden_channels=HIDDEN_GCN,
+    nv_size=NV_SIZE,
+    dropout=DROPOUT_GCN
+).to(DEVICE)
+
+trainable = sum(p.numel() for p in model_gcn.parameters() if p.requires_grad)
+print(f"NV_SIZE: {NV_SIZE}")
+print(f"Trainable params: {trainable:,}")
+
+# EPOCHS_GCN    = 50
+# LR_GCN        = 1e-3
+# WEIGHT_DECAY_GCN = 1e-4
+# DROPOUT_GCN   = 0.2
+# HIDDEN_GCN    = 64
+# TOP_K_WORDS   = 250
+
+import torch.nn.functional as F
+from torch_geometric.utils import from_scipy_sparse_matrix
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.feature_selection import SelectKBest, f_classif
+import scipy.sparse as sp
+
+# TF-IDF word-interview edges
+tfidf_gcn = TfidfVectorizer(
+    max_features=5000,
+    min_df=2,
+    sublinear_tf=True,
+    ngram_range=(1, 2)
+    )
+
+X_tfidf_train_gcn = tfidf_gcn.fit_transform(train_df['text_clean'])
+X_tfidf_dev_gcn   = tfidf_gcn.transform(dev_df['text_clean'])
+
+# Feature selection top-250 kata
+selector_gcn = SelectKBest(f_classif, k=TOP_K_WORDS)
+selector_gcn.fit(X_tfidf_train_gcn, train_df['label'].values)
+X_tfidf_train_gcn = selector_gcn.transform(X_tfidf_train_gcn)
+X_tfidf_dev_gcn   = selector_gcn.transform(X_tfidf_dev_gcn)
+
+vocab_size_gcn = X_tfidf_train_gcn.shape[1]  # 250
+n_train_gcn    = len(train_df)
+n_nodes_gcn    = vocab_size_gcn + n_train_gcn
+
+# Node features: eye(250) untuk word nodes, tfidf untuk interview nodes
+word_feats      = torch.eye(vocab_size_gcn)
+interview_feats = torch.tensor(X_tfidf_train_gcn.toarray(), dtype=torch.float)
+x_gcn           = torch.cat([word_feats, interview_feats], dim=0)  # (n_nodes, 250)
+
+# Edges: interview-word dari TF-IDF
+cx   = X_tfidf_train_gcn.tocoo()
+rows = np.concatenate([cx.row + vocab_size_gcn, cx.col])
+cols = np.concatenate([cx.col, cx.row + vocab_size_gcn])
+vals = np.concatenate([cx.data, cx.data])
+
+edge_index_gcn  = torch.tensor([rows, cols], dtype=torch.long)
+edge_weight_gcn = torch.tensor(vals, dtype=torch.float)
+
+# Mask interview nodes
+interview_mask_gcn = torch.zeros(n_nodes_gcn, dtype=torch.bool)
+interview_mask_gcn[vocab_size_gcn:] = True
+
+print(f"Nodes: {n_nodes_gcn} | Edges: {edge_index_gcn.shape[1]}")
+print(f"Node feature dim: {x_gcn.shape[1]}")
+
+x_gcn            = x_gcn.to(DEVICE)
+edge_index_gcn   = edge_index_gcn.to(DEVICE)
+edge_weight_gcn  = edge_weight_gcn.to(DEVICE)
+interview_mask_gcn = interview_mask_gcn.to(DEVICE)
+y_train_gcn      = torch.tensor(y_train, dtype=torch.float).to(DEVICE)
+nv_train_tensor  = torch.tensor(nv_train, dtype=torch.float).to(DEVICE)
+
+NV_SIZE = nv_train.shape[1]  # tambah ini
+
+model_gcn = GCNRegressorModel(
+    in_channels=vocab_size_gcn,
+    hidden_channels=HIDDEN_GCN,
+    nv_size=NV_SIZE,
+    dropout=DROPOUT_GCN
+).to(DEVICE)
+
+trainable = sum(p.numel() for p in model_gcn.parameters() if p.requires_grad)
+print(f"NV_SIZE: {NV_SIZE}")
+print(f"Trainable params: {trainable:,}")
+
+optimizer_gcn = optim.AdamW(model_gcn.parameters(), lr=LR_GCN, weight_decay=WEIGHT_DECAY_GCN)
+loss_fn_reg   = nn.MSELoss()
+loss_fn_cls   = nn.BCEWithLogitsLoss()
+
+print(f"Optimizer: AdamW | LR: {LR_GCN} | Epochs: {EPOCHS_GCN}")
+
+# optimizer_gcn = optim.AdamW(model_gcn.parameters(), lr=LR_GCN, weight_decay=WEIGHT_DECAY_GCN)
+# loss_fn_gcn   = nn.HuberLoss(delta=3.0)  # ganti dari MSELoss
+
+# print(f"Optimizer: AdamW | LR: {LR_GCN} | Epochs: {EPOCHS_GCN}")
+
+history_gcn       = {'train_loss': [], 'val_mae': [], 'val_rmse': [], 'val_r2': []}
+best_val_loss_gcn = float('inf')
+best_epoch_gcn    = -1
+patience          = 20
+no_improve        = 0
+
+y_train_label_gcn = torch.tensor(train_df['label'].values, dtype=torch.float).to(DEVICE)
+nv_test_tensor    = torch.tensor(nv_test,  dtype=torch.float).to(DEVICE)
+y_test_gcn        = torch.tensor(y_test,   dtype=torch.float).to(DEVICE)
+
+for epoch in range(1, EPOCHS_GCN + 1):
+    # Train
+    model_gcn.train()
+    optimizer_gcn.zero_grad()
+    pred_reg, pred_cls = model_gcn(x_gcn, edge_index_gcn, edge_weight_gcn, interview_mask_gcn, nv_train_tensor)
+    loss_r = loss_fn_reg(pred_reg, y_train_gcn)
+    loss_c = loss_fn_cls(pred_cls, y_train_label_gcn)
+    loss   = loss_r + 0.3 * loss_c   # multitask: regression dominan
+    loss.backward()
+    nn.utils.clip_grad_norm_(model_gcn.parameters(), 1.0)
+    optimizer_gcn.step()
+
+    # Eval
+    model_gcn.eval()
+    with torch.no_grad():
+        interview_feats_dev_gpu = torch.tensor(X_tfidf_dev_gcn.toarray(), dtype=torch.float).to(DEVICE)
+        x_eval   = torch.cat([word_feats.to(DEVICE), interview_feats_dev_gpu], dim=0)
+        cx_dev   = X_tfidf_dev_gcn.tocoo()
+        n_word   = vocab_size_gcn
+        rows_d   = np.concatenate([cx_dev.row + n_word, cx_dev.col])
+        cols_d   = np.concatenate([cx_dev.col,           cx_dev.row + n_word])
+        vals_d   = np.concatenate([cx_dev.data,          cx_dev.data])
+        ei_dev   = torch.tensor([rows_d, cols_d], dtype=torch.long).to(DEVICE)
+        ew_dev   = torch.tensor(vals_d,            dtype=torch.float).to(DEVICE)
+        mask_dev = torch.zeros(n_word + len(dev_df), dtype=torch.bool).to(DEVICE)
+        mask_dev[n_word:] = True
+        preds_dev, _ = model_gcn(x_eval, ei_dev, ew_dev, mask_dev, nv_test_tensor)
+        preds_dev    = np.clip(preds_dev.cpu().numpy(), 0, 27)
+
+    val_mae  = mean_absolute_error(y_test, preds_dev)
+    val_rmse = mean_squared_error(y_test, preds_dev) ** 0.5
+    val_r2   = r2_score(y_test, preds_dev)
+    val_loss = mean_squared_error(y_test, preds_dev)
+
+    history_gcn['train_loss'].append(loss.item())
+    history_gcn['val_mae'].append(val_mae)
+    history_gcn['val_rmse'].append(val_rmse)
+    history_gcn['val_r2'].append(val_r2)
+
+    print(f"Epoch {epoch:02d}/{EPOCHS_GCN} | Train Loss: {loss.item():.4f} | Val Loss: {val_loss:.4f} | MAE: {val_mae:.4f} | RMSE: {val_rmse:.4f} | R²: {val_r2:.4f}")
+
+    if val_loss < best_val_loss_gcn:
+        best_val_loss_gcn = val_loss
+        best_epoch_gcn    = epoch
+        no_improve        = 0
+        torch.save(model_gcn.state_dict(), "best_model_gcn.pt")
+        print(f"Best model saved (epoch {epoch})")
+    else:
+        no_improve += 1
+        if no_improve >= patience:
+            print(f"Early stopping at epoch {epoch}")
+            break
+
+print(f"\nDone. Best epoch: {best_epoch_gcn} | Best Val Loss: {best_val_loss_gcn:.4f}")
+
+print(f"interview_mask_gcn sum: {interview_mask_gcn.cpu().sum()}")
+print(f"n_train_gcn           : {n_train_gcn}")
+print(f"y_train_label_gcn shape: {y_train_label_gcn.shape}")
+print(f"nv_train_tensor shape  : {nv_train_tensor.shape}")
+print(f"x_gcn shape            : {x_gcn.shape}")
+
+print(nv_train_tensor.shape)
+print(nv_test_tensor.shape)
+
+epochs_range = range(1, len(history_gcn['train_loss']) + 1)
+fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+
+# Plot Training Loss vs. Validation Loss
+axes[0].plot(epochs_range, history_gcn['train_loss'], label='Train Loss', marker='o', markersize=4, alpha=0.8)
+axes[0].axvline(best_epoch_gcn, color='red', linestyle='--', label=f'Best Epoch ({best_epoch_gcn})')
+axes[0].set_title('Loss — GCN')
+axes[0].set_xlabel('Epoch')
+axes[0].set_ylabel('Loss')
+axes[0].legend()
+axes[0].grid(True, linestyle='--', alpha=0.6)
+
+# Plot MAE & RMSE
+axes[1].plot(epochs_range, history_gcn['val_mae'],  label='MAE',  marker='s', markersize=4, color='orange', alpha=0.8)
+axes[1].plot(epochs_range, history_gcn['val_rmse'], label='RMSE', marker='s', markersize=4, color='purple', alpha=0.8)
+axes[1].axvline(best_epoch_gcn, color='red', linestyle='--')
+axes[1].set_title('MAE & RMSE — GCN')
+axes[1].set_xlabel('Epoch')
+axes[1].set_ylabel('Metric Value')
+axes[1].legend()
+axes[1].grid(True, linestyle='--', alpha=0.6)
+
+# Plot R²
+axes[2].plot(epochs_range, history_gcn['val_r2'], label='R²', marker='^', markersize=4, color='green', alpha=0.8)
+axes[2].axvline(best_epoch_gcn, color='red', linestyle='--')
+axes[2].set_title('R² — GCN')
+axes[2].set_xlabel('Epoch')
+axes[2].set_ylabel('R² Score')
+axes[2].legend()
+axes[2].grid(True, linestyle='--', alpha=0.6)
+
+plt.tight_layout()
+plt.show()
+
+# Save history to CSV
+history_df_gcn = pd.DataFrame(history_gcn, index=epochs_range)
+history_df_gcn.index.name = 'epoch'
+history_df_gcn.to_csv('training_history_gcn.csv')
+print("Training history saved to training_history_gcn.csv")
+
+# ── CELL: Split train/dev untuk transformer ───────────────────────────────────
+
+train_df = df[df['split'] == 'train'].copy().reset_index(drop=True)
+dev_df   = df[df['split'] == 'dev'].copy().reset_index(drop=True)
+
+# Pastiin kolom extra ada (dibuat di section baseline, carry over ke sini)
+LENGTH_COLS  = ['word_count', 'utterance_count', 'avg_utt_len', 'response_brevity']
+LEXICAL_COLS = ['neg_ratio', 'pos_ratio', 'sentiment_gap']
+
+# Kalau kolom ini belum ada (misal baseline section di-skip), bikin ulang
+if 'avg_utt_len' not in train_df.columns:
+    for d in [train_df, dev_df]:
+        d['avg_utt_len']      = d['word_count'] / (d['utterance_count'] + 1)
+        d['response_brevity'] = (d['utterance_count'] < 50).astype(int)
+
+if 'neg_ratio' not in train_df.columns:
+    NEGATIVE_WORDS = {'hopeless','worthless','empty','tired','sad','lonely',
+                      'fail','useless','burden','numb','anxious','hate'}
+    POSITIVE_WORDS = {'happy','good','fine','great','better','enjoy',
+                      'love','hope','okay','well','improving'}
+    def lexical_features(text):
+        words = set(str(text).lower().split())
+        neg   = len(words & NEGATIVE_WORDS)
+        pos   = len(words & POSITIVE_WORDS)
+        total = len(words) + 1
+        return {'neg_ratio': neg/total, 'pos_ratio': pos/total, 'sentiment_gap': (neg-pos)/total}
+    for d in [train_df, dev_df]:
+        lex = d['text'].apply(lexical_features).apply(pd.Series)
+        d[LEXICAL_COLS] = lex.values
+
+NV_FEATURE_COLS = [f'nv_{tag}' for tag in NONVERBAL_TAGS] + ['nv_total', 'filler_count']
+ALL_EXTRA_COLS  = NV_FEATURE_COLS + LENGTH_COLS + LEXICAL_COLS
+
+from sklearn.preprocessing import StandardScaler
+extra_scaler = StandardScaler()
+nv_train     = extra_scaler.fit_transform(train_df[ALL_EXTRA_COLS].fillna(0)).astype(np.float32)
+nv_dev       = extra_scaler.transform(dev_df[ALL_EXTRA_COLS].fillna(0)).astype(np.float32)
+
+y_train = train_df['phq8_target'].values
+y_dev   = dev_df['phq8_target'].values
+
+NV_SIZE = len(ALL_EXTRA_COLS)
+print(f"Train: {len(train_df)} | Dev: {len(dev_df)}")
+print(f"NV feature size: {NV_SIZE}")
+print(f"Columns check: {ALL_EXTRA_COLS}")
+
+# ── CELL: clean_text_transformer ─────────────────────────────────────────────
+
+def normalize_slang(text, slang_dict):
+    pattern = re.compile(
+        r'\b(' + '|'.join(map(re.escape, slang_dict.keys())) + r')\b',
+        re.IGNORECASE
+    )
+    return pattern.sub(lambda m: slang_dict.get(m.group().lower(), m.group()), text)
+
+def clean_text_transformer(text, slang_dict=None):
+    text = str(text).lower()
+    text = re.sub(r'<[^>]+>', ' ', text)
+    text = re.sub(r'\[.*?\]', ' ', text)
+    text = re.sub(r'\(.*?\)', ' ', text)
+    text = re.sub(r'scrubbed_entry', ' ', text)
+    if slang_dict:
+        text = normalize_slang(text, slang_dict)
+    text = re.sub(r"[^a-z0-9\s']", ' ', text)
+    text = re.sub(r"(?<![a-z])'|'(?![a-z])", ' ', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
+
+train_df['text_bert'] = train_df['text'].apply(lambda x: clean_text_transformer(x, SLANG_DICT))
+dev_df['text_bert']   = dev_df['text'].apply(lambda x: clean_text_transformer(x, SLANG_DICT))
+
+print(train_df['text_bert'].iloc[0][:300])
+
+# ── CELL: Lemmatisasi ─────────────────────────────────────────────────────────
+
+from nltk.stem import WordNetLemmatizer
+from nltk.corpus import stopwords
+
+lemmatizer = WordNetLemmatizer()
+stop_words = set(stopwords.words('english'))
+
+KEEP_WORDS = {
+    'not', 'no', 'never', 'nothing', 'nobody', 'nowhere',
+    'nor', 'neither', 'cannot', 'without', 'hardly', 'barely',
+    'feeling', 'felt', 'feel', 'sad', 'tired', 'empty', 'hopeless',
+    'worthless', 'alone', 'crying', 'sleeping', 'eating'
+}
+
+def lemmatize_text(text):
+    tokens = text.split()
+    lemmatized = []
+    for token in tokens:
+        if token in KEEP_WORDS:
+            lemmatized.append(token)
+        elif token not in stop_words:
+            lemmatized.append(lemmatizer.lemmatize(token))
+    return ' '.join(lemmatized)
+
+train_df['text_bert'] = train_df['text_bert'].apply(lemmatize_text)
+dev_df['text_bert']   = dev_df['text_bert'].apply(lemmatize_text)
+
+print(train_df['text_bert'].iloc[0][:300])
+print(f"\nAvg token count after lemmatization: {train_df['text_bert'].apply(lambda x: len(x.split())).mean():.0f}")
+
+# ── CELL: Tokenizer BERT ──────────────────────────────────────────────────────
+
+from transformers import AutoTokenizer
+
+BERT_MODEL_NAME = "bert-base-uncased"
+tokenizer_bert  = AutoTokenizer.from_pretrained(BERT_MODEL_NAME)
+
+sample = train_df['text_bert'].iloc[0]
+tokens = tokenizer_bert(
+    sample,
+    truncation=True,
+    padding="max_length",
+    max_length=512,
+    return_tensors="pt"
+)
+print("[BERT] input_ids shape     :", tokens['input_ids'].shape)
+print("[BERT] attention_mask shape:", tokens['attention_mask'].shape)
+print("[BERT] CLS token id        :", tokens['input_ids'][0][0].item())
+
+# ── CELL: Tokenizer MPNet ─────────────────────────────────────────────────────
+
+from transformers import AutoTokenizer
+
+MPNET_MODEL_NAME = "sentence-transformers/all-mpnet-base-v2"
+tokenizer_mpnet  = AutoTokenizer.from_pretrained(MPNET_MODEL_NAME)
+
+sample = train_df['text_bert'].iloc[0]
+tokens = tokenizer_mpnet(
+    sample,
+    truncation=True,
+    padding="max_length",
+    max_length=512,
+    return_tensors="pt"
+)
+print("[MPNet] input_ids shape     :", tokens['input_ids'].shape)
+print("[MPNet] attention_mask shape:", tokens['attention_mask'].shape)
+print("[MPNet] CLS token id        :", tokens['input_ids'][0][0].item())
+
+# ── CELL: tokenize_with_chunks (dipake semua model) ───────────────────────────
+# Head-tail truncation: ambil 256 token awal + 256 token akhir dalam satu chunk.
+# Lebih simpel dan terbukti efektif untuk transcript panjang vs sliding window.
+
+MAX_LEN      = 512
+HEAD_TOKENS  = 256
+TAIL_TOKENS  = 256
+
+def tokenize_head_tail(text, tokenizer, max_len=MAX_LEN, head=HEAD_TOKENS, tail=TAIL_TOKENS):
+    ids = tokenizer(
+        text,
+        add_special_tokens=False,
+        return_attention_mask=False,
+        return_token_type_ids=False,
+    )['input_ids']
+
+    bos = tokenizer.cls_token_id or tokenizer.bos_token_id
+    eos = tokenizer.sep_token_id or tokenizer.eos_token_id
+    inner = max_len - 2  # slot untuk [CLS] dan [SEP]
+
+    if len(ids) > inner:
+        h = min(head, inner // 2)
+        t = inner - h
+        ids = ids[:h] + ids[-t:]
+
+    ids    = [bos] + ids + [eos]
+    pad    = max_len - len(ids)
+    mask   = [1] * len(ids) + [0] * pad
+    ids    = ids + [tokenizer.pad_token_id] * pad
+
+    return ids, mask
+
+# Quick check kedua tokenizer
+for name, tok in [("BERT", tokenizer_bert), ("MPNet", tokenizer_mpnet)]:
+    ids, mask = tokenize_head_tail(train_df['text_bert'].iloc[0], tok)
+    print(f"[{name}] ids len: {len(ids)} | non-pad tokens: {sum(mask)}")
+
+# ── CELL: Tokenizer MiniLM ────────────────────────────────────────────────────
+
+from transformers import AutoTokenizer
+
+MINILM_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+tokenizer_minilm  = AutoTokenizer.from_pretrained(MINILM_MODEL_NAME)
+
+sample = train_df['text_bert'].iloc[0]
+tokens = tokenizer_minilm(
+    sample,
+    truncation=True,
+    padding="max_length",
+    max_length=512,
+    return_tensors="pt"
+)
+print("[MiniLM] input_ids shape     :", tokens['input_ids'].shape)
+print("[MiniLM] attention_mask shape:", tokens['attention_mask'].shape)
+print("[MiniLM] CLS token id        :", tokens['input_ids'][0][0].item())
+
+# ── CELL: Dataset Class ───────────────────────────────────────────────────────
+
+import torch
+from torch.utils.data import Dataset
+
+class DepressionDataset(Dataset):
+    def __init__(self, texts, labels, nv_features, tokenizer, max_len=MAX_LEN):
+        self.labels    = labels
+        self.nv        = nv_features        # shape (N, NV_SIZE), sudah di-scale
+        self.tokenizer = tokenizer
+        self.max_len   = max_len
+        self.data      = []
+
+        for text in texts:
+            ids, mask = tokenize_head_tail(text, tokenizer, max_len)
+            self.data.append({
+                'input_ids':      torch.tensor(ids,  dtype=torch.long),
+                'attention_mask': torch.tensor(mask, dtype=torch.long),
+            })
+
+    def __len__(self):
+        return len(self.labels)
+
+    def __getitem__(self, idx):
+        return {
+            'input_ids':      self.data[idx]['input_ids'],
+            'attention_mask': self.data[idx]['attention_mask'],
+            'nv_features':    torch.tensor(self.nv[idx],       dtype=torch.float),
+            'labels':         torch.tensor(self.labels[idx],   dtype=torch.float),
+        }
+
+# # ── CELL: DataLoader BERT ─────────────────────────────────────────────────────
+
+# from torch.utils.data import DataLoader
+
+# BATCH_SIZE = 8
+
+# train_dataset_bert = DepressionDataset(
+#     texts       = train_df['text_bert'].tolist(),
+#     labels      = y_train,
+#     nv_features = nv_train,
+#     tokenizer   = tokenizer_bert,
+# )
+# dev_dataset_bert = DepressionDataset(
+#     texts       = dev_df['text_bert'].tolist(),
+#     labels      = y_dev,
+#     nv_features = nv_dev,
+#     tokenizer   = tokenizer_bert,
+# )
+
+# train_loader_bert = DataLoader(train_dataset_bert, batch_size=BATCH_SIZE, shuffle=True)
+# dev_loader_bert   = DataLoader(dev_dataset_bert,   batch_size=BATCH_SIZE, shuffle=False)
+
+# print(f"[BERT] Train batches: {len(train_loader_bert)} | Dev batches: {len(dev_loader_bert)}")
+
+# # Cek shape satu batch
+# batch = next(iter(train_loader_bert))
+# print(f"  input_ids:      {batch['input_ids'].shape}")
+# print(f"  attention_mask: {batch['attention_mask'].shape}")
+# print(f"  nv_features:    {batch['nv_features'].shape}")
+# print(f"  labels:         {batch['labels'].shape}")
+
+# ── CELL: DataLoader BERT ─────────────────────────────────────────────────────
+
+from torch.utils.data import DataLoader
+
+BATCH_SIZE = 8
+
+train_dataset_bert = DepressionDataset(
+    texts       = train_df['text_bert'].tolist(),
+    labels      = y_train,
+    nv_features = nv_train,
+    tokenizer   = tokenizer_bert,
+)
+dev_dataset_bert = DepressionDataset(
+    texts       = dev_df['text_bert'].tolist(),
+    labels      = y_dev,
+    nv_features = nv_dev,
+    tokenizer   = tokenizer_bert,
+)
+
+# Generator untuk reproducible shuffle
+g_bert = torch.Generator()
+g_bert.manual_seed(SEED)
+
+train_loader_bert = DataLoader(train_dataset_bert, batch_size=BATCH_SIZE, shuffle=True,  generator=g_bert)
+dev_loader_bert   = DataLoader(dev_dataset_bert,   batch_size=BATCH_SIZE, shuffle=False)
+
+print(f"[BERT] Train batches: {len(train_loader_bert)} | Dev batches: {len(dev_loader_bert)}")
+
+batch = next(iter(train_loader_bert))
+print(f"  input_ids:      {batch['input_ids'].shape}")
+print(f"  attention_mask: {batch['attention_mask'].shape}")
+print(f"  nv_features:    {batch['nv_features'].shape}")
+print(f"  labels:         {batch['labels'].shape}")
+
+# # ── CELL: DataLoader MPNet ────────────────────────────────────────────────────
+
+# from torch.utils.data import DataLoader
+
+# BATCH_SIZE = 8
+
+# train_dataset_mpnet = DepressionDataset(
+#     texts       = train_df['text_bert'].tolist(),
+#     labels      = y_train,
+#     nv_features = nv_train,
+#     tokenizer   = tokenizer_mpnet,
+# )
+# dev_dataset_mpnet = DepressionDataset(
+#     texts       = dev_df['text_bert'].tolist(),
+#     labels      = y_dev,
+#     nv_features = nv_dev,
+#     tokenizer   = tokenizer_mpnet,
+# )
+
+# train_loader_mpnet = DataLoader(train_dataset_mpnet, batch_size=BATCH_SIZE, shuffle=True)
+# dev_loader_mpnet   = DataLoader(dev_dataset_mpnet,   batch_size=BATCH_SIZE, shuffle=False)
+
+# print(f"[MPNet] Train batches: {len(train_loader_mpnet)} | Dev batches: {len(dev_loader_mpnet)}")
+
+# batch = next(iter(train_loader_mpnet))
+# print(f"  input_ids:      {batch['input_ids'].shape}")
+# print(f"  attention_mask: {batch['attention_mask'].shape}")
+# print(f"  nv_features:    {batch['nv_features'].shape}")
+# print(f"  labels:         {batch['labels'].shape}")
+
+# ── CELL: DataLoader MPNet ────────────────────────────────────────────────────
+
+from torch.utils.data import DataLoader
+
+BATCH_SIZE = 8
+
+train_dataset_mpnet = DepressionDataset(
+    texts       = train_df['text_bert'].tolist(),
+    labels      = y_train,
+    nv_features = nv_train,
+    tokenizer   = tokenizer_mpnet,
+)
+dev_dataset_mpnet = DepressionDataset(
+    texts       = dev_df['text_bert'].tolist(),
+    labels      = y_dev,
+    nv_features = nv_dev,
+    tokenizer   = tokenizer_mpnet,
+)
+
+# Generator untuk reproducible shuffle
+g_mpnet = torch.Generator()
+g_mpnet.manual_seed(SEED)
+
+train_loader_mpnet = DataLoader(train_dataset_mpnet, batch_size=BATCH_SIZE, shuffle=True,  generator=g_mpnet)
+dev_loader_mpnet   = DataLoader(dev_dataset_mpnet,   batch_size=BATCH_SIZE, shuffle=False)
+
+print(f"[MPNet] Train batches: {len(train_loader_mpnet)} | Dev batches: {len(dev_loader_mpnet)}")
+
+batch = next(iter(train_loader_mpnet))
+print(f"  input_ids:      {batch['input_ids'].shape}")
+print(f"  attention_mask: {batch['attention_mask'].shape}")
+print(f"  nv_features:    {batch['nv_features'].shape}")
+print(f"  labels:         {batch['labels'].shape}")
+
+# # ── CELL: DataLoader MiniLM ───────────────────────────────────────────────────
+
+# from torch.utils.data import DataLoader
+
+# BATCH_SIZE = 8
+
+# train_dataset_minilm = DepressionDataset(
+#     texts       = train_df['text_bert'].tolist(),
+#     labels      = y_train,
+#     nv_features = nv_train,
+#     tokenizer   = tokenizer_minilm,
+# )
+# dev_dataset_minilm = DepressionDataset(
+#     texts       = dev_df['text_bert'].tolist(),
+#     labels      = y_dev,
+#     nv_features = nv_dev,
+#     tokenizer   = tokenizer_minilm,
+# )
+
+# train_loader_minilm = DataLoader(train_dataset_minilm, batch_size=BATCH_SIZE, shuffle=True)
+# dev_loader_minilm   = DataLoader(dev_dataset_minilm,   batch_size=BATCH_SIZE, shuffle=False)
+
+# print(f"[MiniLM] Train batches: {len(train_loader_minilm)} | Dev batches: {len(dev_loader_minilm)}")
+
+# batch = next(iter(train_loader_minilm))
+# print(f"  input_ids:      {batch['input_ids'].shape}")
+# print(f"  attention_mask: {batch['attention_mask'].shape}")
+# print(f"  nv_features:    {batch['nv_features'].shape}")
+# print(f"  labels:         {batch['labels'].shape}")
+
+# ── CELL: DataLoader MiniLM ───────────────────────────────────────────────────
+
+from torch.utils.data import DataLoader
+
+BATCH_SIZE = 8
+
+train_dataset_minilm = DepressionDataset(
+    texts       = train_df['text_bert'].tolist(),
+    labels      = y_train,
+    nv_features = nv_train,
+    tokenizer   = tokenizer_minilm,
+)
+dev_dataset_minilm = DepressionDataset(
+    texts       = dev_df['text_bert'].tolist(),
+    labels      = y_dev,
+    nv_features = nv_dev,
+    tokenizer   = tokenizer_minilm,
+)
+
+# Generator untuk reproducible shuffle
+g_minilm = torch.Generator()
+g_minilm.manual_seed(SEED)
+
+train_loader_minilm = DataLoader(train_dataset_minilm, batch_size=BATCH_SIZE, shuffle=True,  generator=g_minilm)
+dev_loader_minilm   = DataLoader(dev_dataset_minilm,   batch_size=BATCH_SIZE, shuffle=False)
+
+print(f"[MiniLM] Train batches: {len(train_loader_minilm)} | Dev batches: {len(dev_loader_minilm)}")
+
+batch = next(iter(train_loader_minilm))
+print(f"  input_ids:      {batch['input_ids'].shape}")
+print(f"  attention_mask: {batch['attention_mask'].shape}")
+print(f"  nv_features:    {batch['nv_features'].shape}")
+print(f"  labels:         {batch['labels'].shape}")
+
+# ── CELL: Model Definition ────────────────────────────────────────────────────
+
+import torch.nn as nn
+from transformers import AutoModel
+
+class TransformerRegressor(nn.Module):
+    """
+    Transformer encoder + regression head.
+    head_type:
+        'linear'  — CLS → Linear(1)
+        'mlp'     — CLS → MLP → scalar
+        'attn'    — weighted mean pool semua token → MLP → scalar
+    nv_features digabung ke head input.
+    """
+    def __init__(self, model_name, head_type='mlp', nv_size=NV_SIZE, dropout=0.1):
+        super().__init__()
+        self.encoder   = AutoModel.from_pretrained(model_name)
+        hidden         = self.encoder.config.hidden_size
+        self.head_type = head_type
+        self.dropout   = nn.Dropout(dropout)
+
+        in_features = hidden + nv_size
+
+        if head_type == 'linear':
+            self.head = nn.Linear(in_features, 1)
+
+        elif head_type == 'mlp':
+            self.head = nn.Sequential(
+                nn.Linear(in_features, 256),
+                nn.LayerNorm(256),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(256, 64),
+                nn.GELU(),
+                nn.Linear(64, 1),
+            )
+
+        elif head_type == 'attn':
+            # Belajar bobot tiap token sebelum pooling
+            self.token_attn = nn.Linear(hidden, 1)
+            self.head = nn.Sequential(
+                nn.Linear(in_features, 256),
+                nn.LayerNorm(256),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(256, 1),
+            )
+
+    def forward(self, input_ids, attention_mask, nv_features):
+        out    = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
+        hidden = out.last_hidden_state   # (B, L, H)
+
+        if self.head_type == 'attn':
+            # Attention pool atas semua token (bukan cuma CLS)
+            scores  = self.token_attn(hidden).squeeze(-1)                    # (B, L)
+            scores  = scores.masked_fill(attention_mask == 0, -1e9)
+            weights = torch.softmax(scores, dim=1).unsqueeze(-1)             # (B, L, 1)
+            pooled  = (hidden * weights).sum(dim=1)                          # (B, H)
+        else:
+            pooled = hidden[:, 0, :]   # CLS token
+
+        pooled = self.dropout(pooled)
+        x      = torch.cat([pooled, nv_features], dim=-1)
+        return self.head(x).squeeze(-1)
+
+# ── CELL: Instantiate BERT Models ────────────────────────────────────────────
+
+model_bert_mlp = TransformerRegressor(
+    model_name = "bert-base-uncased",
+    head_type  = 'mlp',
+    nv_size    = NV_SIZE,
+    dropout    = 0.1,
+).to(DEVICE)
+
+model_bert_attn = TransformerRegressor(
+    model_name = "bert-base-uncased",
+    head_type  = 'attn',
+    nv_size    = NV_SIZE,
+    dropout    = 0.1,
+).to(DEVICE)
+
+model_bert_linear = TransformerRegressor(
+    model_name = "bert-base-uncased",
+    head_type  = 'linear',
+    nv_size    = NV_SIZE,
+    dropout    = 0.1,
+).to(DEVICE)
+
+def count_params(m):
+    return sum(p.numel() for p in m.parameters() if p.requires_grad)
+
+print(f"[BERT MLP]    trainable params: {count_params(model_bert_mlp):,}")
+print(f"[BERT Attn]   trainable params: {count_params(model_bert_attn):,}")
+print(f"[BERT Linear] trainable params: {count_params(model_bert_linear):,}")
+print(f"\nEncoder hidden size: {model_bert_mlp.encoder.config.hidden_size}")
+print(model_bert_mlp)
+
+# ── CELL: Instantiate MPNet Models ───────────────────────────────────────────
+
+model_mpnet_mlp = TransformerRegressor(
+    model_name = "sentence-transformers/all-mpnet-base-v2",
+    head_type  = 'mlp',
+    nv_size    = NV_SIZE,
+    dropout    = 0.1,
+).to(DEVICE)
+
+model_mpnet_attn = TransformerRegressor(
+    model_name = "sentence-transformers/all-mpnet-base-v2",
+    head_type  = 'attn',
+    nv_size    = NV_SIZE,
+    dropout    = 0.1,
+).to(DEVICE)
+
+model_mpnet_linear = TransformerRegressor(
+    model_name = "sentence-transformers/all-mpnet-base-v2",
+    head_type  = 'linear',
+    nv_size    = NV_SIZE,
+    dropout    = 0.1,
+).to(DEVICE)
+
+print(f"[MPNet MLP]    trainable params: {count_params(model_mpnet_mlp):,}")
+print(f"[MPNet Attn]   trainable params: {count_params(model_mpnet_attn):,}")
+print(f"[MPNet Linear] trainable params: {count_params(model_mpnet_linear):,}")
+print(f"\nEncoder hidden size: {model_mpnet_mlp.encoder.config.hidden_size}")
+print(model_mpnet_mlp)
+
+# ── CELL: Instantiate MiniLM Models ──────────────────────────────────────────
+# MiniLM hidden size = 384 (lebih kecil dari BERT/MPNet yang 768)
+
+model_minilm_mlp = TransformerRegressor(
+    model_name = MINILM_MODEL_NAME,
+    head_type  = 'mlp',
+    nv_size    = NV_SIZE,
+    dropout    = 0.1,
+).to(DEVICE)
+
+model_minilm_attn = TransformerRegressor(
+    model_name = MINILM_MODEL_NAME,
+    head_type  = 'attn',
+    nv_size    = NV_SIZE,
+    dropout    = 0.1,
+).to(DEVICE)
+
+model_minilm_linear = TransformerRegressor(
+    model_name = MINILM_MODEL_NAME,
+    head_type  = 'linear',
+    nv_size    = NV_SIZE,
+    dropout    = 0.1,
+).to(DEVICE)
+
+print(f"[MiniLM MLP]    trainable params: {count_params(model_minilm_mlp):,}")
+print(f"[MiniLM Attn]   trainable params: {count_params(model_minilm_attn):,}")
+print(f"[MiniLM Linear] trainable params: {count_params(model_minilm_linear):,}")
+print(f"\nEncoder hidden size: {model_minilm_mlp.encoder.config.hidden_size}")
+print(model_minilm_mlp)
+
+# ── CELL: Train/Eval Helper ───────────────────────────────────────────────────
+
+import torch, torch.nn as nn, numpy as np
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+
+def train_one_epoch(model, loader, optimizer, scheduler, device, loss_fn):
+    model.train()
+    total_loss = 0
+    for batch in loader:
+        ids  = batch['input_ids'].to(device)
+        mask = batch['attention_mask'].to(device)
+        nv   = batch['nv_features'].to(device)
+        y    = batch['labels'].to(device)
+
+        optimizer.zero_grad()
+        pred = model(ids, mask, nv)
+        loss = loss_fn(pred, y)
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        if scheduler: scheduler.step()
+        total_loss += loss.item()
+    return total_loss / len(loader)
+
+@torch.no_grad()
+def evaluate(model, loader, device):
+    model.eval()
+    preds_all, labels_all = [], []
+    for batch in loader:
+        ids  = batch['input_ids'].to(device)
+        mask = batch['attention_mask'].to(device)
+        nv   = batch['nv_features'].to(device)
+        pred = model(ids, mask, nv).cpu().numpy()
+        preds_all.append(pred)
+        labels_all.append(batch['labels'].numpy())
+    preds  = np.clip(np.concatenate(preds_all), 0, 27)
+    labels = np.concatenate(labels_all)
+    return {
+        'mae':  mean_absolute_error(labels, preds),
+        'rmse': mean_squared_error(labels, preds) ** 0.5,
+        'r2':   r2_score(labels, preds),
+        'mse':  mean_squared_error(labels, preds),
+    }
+
+print("Helper ready.")
+
+# ── CELL: Train BERT + MLP ────────────────────────────────────────────────────
+
+from transformers import get_cosine_schedule_with_warmup
+import torch.optim as optim
+
+EPOCHS_TF  = 40
+LR_TF      = 1e-5
+SAVE_NAME  = "best_bert_mlp.pt"
+
+model      = model_bert_mlp
+optimizer  = optim.AdamW(
+    [{'params': model.encoder.parameters(), 'lr': LR_TF},
+     {'params': model.head.parameters(),    'lr': LR_TF * 10}],
+    weight_decay=1e-2
+)
+total_steps = len(train_loader_bert) * EPOCHS_TF
+scheduler   = get_cosine_schedule_with_warmup(optimizer, int(total_steps * 0.1), total_steps)
+loss_fn     = nn.HuberLoss(delta=3.0)
+
+history_bert_mlp  = {'train_loss': [], 'val_mae': [], 'val_rmse': [], 'val_r2': []}
+best_val_loss     = float('inf')
+best_epoch        = -1
+patience, no_impr = 7, 0
+
+for epoch in range(1, EPOCHS_TF + 1):
+    tr_loss = train_one_epoch(model, train_loader_bert, optimizer, scheduler, DEVICE, loss_fn)
+    metrics = evaluate(model, dev_loader_bert, DEVICE)
+
+    history_bert_mlp['train_loss'].append(tr_loss)
+    history_bert_mlp['val_mae'].append(metrics['mae'])
+    history_bert_mlp['val_rmse'].append(metrics['rmse'])
+    history_bert_mlp['val_r2'].append(metrics['r2'])
+
+    print(f"[BERT-MLP] Ep {epoch:02d}/{EPOCHS_TF} | Loss: {tr_loss:.4f} | MAE: {metrics['mae']:.4f} | RMSE: {metrics['rmse']:.4f} | R²: {metrics['r2']:.4f}")
+
+    if metrics['mse'] < best_val_loss:
+        best_val_loss = metrics['mse']; best_epoch = epoch; no_impr = 0
+        torch.save(model.state_dict(), SAVE_NAME)
+        print(f"  ✅ Saved (epoch {epoch})")
+    else:
+        no_impr += 1
+        if no_impr >= patience:
+            print(f"  Early stopping epoch {epoch}"); break
+
+print(f"Best epoch: {best_epoch} | Best MSE: {best_val_loss:.4f}")
+
+# ── CELL: Train BERT + Attn ───────────────────────────────────────────────────
+
+EPOCHS_TF  = 20
+LR_TF      = 1e-5
+SAVE_NAME  = "best_bert_attn.pt"
+
+model      = model_bert_attn
+optimizer  = optim.AdamW(
+    [{'params': model.encoder.parameters(),    'lr': LR_TF},
+     {'params': model.token_attn.parameters(), 'lr': LR_TF * 10},
+     {'params': model.head.parameters(),       'lr': LR_TF * 10}],
+    weight_decay=1e-2
+)
+total_steps = len(train_loader_bert) * EPOCHS_TF
+scheduler   = get_cosine_schedule_with_warmup(optimizer, int(total_steps * 0.1), total_steps)
+loss_fn     = nn.HuberLoss(delta=3.0)
+
+history_bert_attn = {'train_loss': [], 'val_mae': [], 'val_rmse': [], 'val_r2': []}
+best_val_loss     = float('inf')
+best_epoch        = -1
+patience, no_impr = 7, 0
+
+for epoch in range(1, EPOCHS_TF + 1):
+    tr_loss = train_one_epoch(model, train_loader_bert, optimizer, scheduler, DEVICE, loss_fn)
+    metrics = evaluate(model, dev_loader_bert, DEVICE)
+
+    history_bert_attn['train_loss'].append(tr_loss)
+    history_bert_attn['val_mae'].append(metrics['mae'])
+    history_bert_attn['val_rmse'].append(metrics['rmse'])
+    history_bert_attn['val_r2'].append(metrics['r2'])
+
+    print(f"[BERT-Attn] Ep {epoch:02d}/{EPOCHS_TF} | Loss: {tr_loss:.4f} | MAE: {metrics['mae']:.4f} | RMSE: {metrics['rmse']:.4f} | R²: {metrics['r2']:.4f}")
+
+    if metrics['mse'] < best_val_loss:
+        best_val_loss = metrics['mse']; best_epoch = epoch; no_impr = 0
+        torch.save(model.state_dict(), SAVE_NAME)
+        print(f"  ✅ Saved (epoch {epoch})")
+    else:
+        no_impr += 1
+        if no_impr >= patience:
+            print(f"  Early stopping epoch {epoch}"); break
+
+print(f"Best epoch: {best_epoch} | Best MSE: {best_val_loss:.4f}")
+
+# ── CELL: Train BERT + Linear ─────────────────────────────────────────────────
+
+EPOCHS_TF  = 20
+LR_TF      = 2e-5
+SAVE_NAME  = "best_bert_linear.pt"
+
+model      = model_bert_linear
+optimizer  = optim.AdamW(
+    [{'params': model.encoder.parameters(), 'lr': LR_TF},
+     {'params': model.head.parameters(),    'lr': LR_TF * 10}],
+    weight_decay=1e-2
+)
+total_steps = len(train_loader_bert) * EPOCHS_TF
+scheduler   = get_cosine_schedule_with_warmup(optimizer, int(total_steps * 0.1), total_steps)
+loss_fn     = nn.HuberLoss(delta=3.0)
+
+history_bert_linear = {'train_loss': [], 'val_mae': [], 'val_rmse': [], 'val_r2': []}
+best_val_loss       = float('inf')
+best_epoch          = -1
+patience, no_impr   = 7, 0
+
+for epoch in range(1, EPOCHS_TF + 1):
+    tr_loss = train_one_epoch(model, train_loader_bert, optimizer, scheduler, DEVICE, loss_fn)
+    metrics = evaluate(model, dev_loader_bert, DEVICE)
+
+    history_bert_linear['train_loss'].append(tr_loss)
+    history_bert_linear['val_mae'].append(metrics['mae'])
+    history_bert_linear['val_rmse'].append(metrics['rmse'])
+    history_bert_linear['val_r2'].append(metrics['r2'])
+
+    print(f"[BERT-Lin] Ep {epoch:02d}/{EPOCHS_TF} | Loss: {tr_loss:.4f} | MAE: {metrics['mae']:.4f} | RMSE: {metrics['rmse']:.4f} | R²: {metrics['r2']:.4f}")
+
+    if metrics['mse'] < best_val_loss:
+        best_val_loss = metrics['mse']; best_epoch = epoch; no_impr = 0
+        torch.save(model.state_dict(), SAVE_NAME)
+        print(f"  ✅ Saved (epoch {epoch})")
+    else:
+        no_impr += 1
+        if no_impr >= patience:
+            print(f"  Early stopping epoch {epoch}"); break
+
+print(f"Best epoch: {best_epoch} | Best MSE: {best_val_loss:.4f}")
+
+# ── CELL: Train MPNet + MLP ───────────────────────────────────────────────────
+
+EPOCHS_TF  = 20
+LR_TF      = 1e-5
+SAVE_NAME  = "best_mpnet_mlp.pt"
+
+model      = model_mpnet_mlp
+optimizer  = optim.AdamW(
+    [{'params': model.encoder.parameters(), 'lr': LR_TF},
+     {'params': model.head.parameters(),    'lr': LR_TF * 10}],
+    weight_decay=1e-2
+)
+total_steps = len(train_loader_mpnet) * EPOCHS_TF
+scheduler   = get_cosine_schedule_with_warmup(optimizer, int(total_steps * 0.1), total_steps)
+loss_fn     = nn.HuberLoss(delta=3.0)
+
+history_mpnet_mlp = {'train_loss': [], 'val_mae': [], 'val_rmse': [], 'val_r2': []}
+best_val_loss     = float('inf')
+best_epoch        = -1
+patience, no_impr = 7, 0
+
+for epoch in range(1, EPOCHS_TF + 1):
+    tr_loss = train_one_epoch(model, train_loader_mpnet, optimizer, scheduler, DEVICE, loss_fn)
+    metrics = evaluate(model, dev_loader_mpnet, DEVICE)
+
+    history_mpnet_mlp['train_loss'].append(tr_loss)
+    history_mpnet_mlp['val_mae'].append(metrics['mae'])
+    history_mpnet_mlp['val_rmse'].append(metrics['rmse'])
+    history_mpnet_mlp['val_r2'].append(metrics['r2'])
+
+    print(f"[MPNet-MLP] Ep {epoch:02d}/{EPOCHS_TF} | Loss: {tr_loss:.4f} | MAE: {metrics['mae']:.4f} | RMSE: {metrics['rmse']:.4f} | R²: {metrics['r2']:.4f}")
+
+    if metrics['mse'] < best_val_loss:
+        best_val_loss = metrics['mse']; best_epoch = epoch; no_impr = 0
+        torch.save(model.state_dict(), SAVE_NAME)
+        print(f"  ✅ Saved (epoch {epoch})")
+    else:
+        no_impr += 1
+        if no_impr >= patience:
+            print(f"  Early stopping epoch {epoch}"); break
+
+print(f"Best epoch: {best_epoch} | Best MSE: {best_val_loss:.4f}")
+
+# ── CELL: Train MPNet + Attn ──────────────────────────────────────────────────
+
+EPOCHS_TF  = 20
+LR_TF      = 1e-5
+SAVE_NAME  = "best_mpnet_attn.pt"
+
+model      = model_mpnet_attn
+optimizer  = optim.AdamW(
+    [{'params': model.encoder.parameters(),    'lr': LR_TF},
+     {'params': model.token_attn.parameters(), 'lr': LR_TF * 10},
+     {'params': model.head.parameters(),       'lr': LR_TF * 10}],
+    weight_decay=1e-2
+)
+total_steps = len(train_loader_mpnet) * EPOCHS_TF
+scheduler   = get_cosine_schedule_with_warmup(optimizer, int(total_steps * 0.1), total_steps)
+loss_fn     = nn.HuberLoss(delta=3.0)
+
+history_mpnet_attn = {'train_loss': [], 'val_mae': [], 'val_rmse': [], 'val_r2': []}
+best_val_loss      = float('inf')
+best_epoch         = -1
+patience, no_impr  = 7, 0
+
+for epoch in range(1, EPOCHS_TF + 1):
+    tr_loss = train_one_epoch(model, train_loader_mpnet, optimizer, scheduler, DEVICE, loss_fn)
+    metrics = evaluate(model, dev_loader_mpnet, DEVICE)
+
+    history_mpnet_attn['train_loss'].append(tr_loss)
+    history_mpnet_attn['val_mae'].append(metrics['mae'])
+    history_mpnet_attn['val_rmse'].append(metrics['rmse'])
+    history_mpnet_attn['val_r2'].append(metrics['r2'])
+
+    print(f"[MPNet-Attn] Ep {epoch:02d}/{EPOCHS_TF} | Loss: {tr_loss:.4f} | MAE: {metrics['mae']:.4f} | RMSE: {metrics['rmse']:.4f} | R²: {metrics['r2']:.4f}")
+
+    if metrics['mse'] < best_val_loss:
+        best_val_loss = metrics['mse']; best_epoch = epoch; no_impr = 0
+        torch.save(model.state_dict(), SAVE_NAME)
+        print(f"  ✅ Saved (epoch {epoch})")
+    else:
+        no_impr += 1
+        if no_impr >= patience:
+            print(f"  Early stopping epoch {epoch}"); break
+
+print(f"Best epoch: {best_epoch} | Best MSE: {best_val_loss:.4f}")
+
+# ── CELL: Train MPNet + Attn ──────────────────────────────────────────────────
+
+EPOCHS_TF  = 35
+LR_TF      = 2e-5
+SAVE_NAME  = "best_mpnet_attn.pt"
+
+model      = model_mpnet_attn
+optimizer  = optim.AdamW(
+    [{'params': model.encoder.parameters(),    'lr': LR_TF},
+     {'params': model.token_attn.parameters(), 'lr': LR_TF * 10},
+     {'params': model.head.parameters(),       'lr': LR_TF * 10}],
+    weight_decay=1e-2
+)
+total_steps = len(train_loader_mpnet) * EPOCHS_TF
+scheduler   = get_cosine_schedule_with_warmup(optimizer, int(total_steps * 0.1), total_steps)
+loss_fn     = nn.HuberLoss(delta=3.0)
+
+history_mpnet_attn = {'train_loss': [], 'val_mae': [], 'val_rmse': [], 'val_r2': []}
+best_val_loss      = float('inf')
+best_epoch         = -1
+patience, no_impr  = 7, 0
+
+for epoch in range(1, EPOCHS_TF + 1):
+    tr_loss = train_one_epoch(model, train_loader_mpnet, optimizer, scheduler, DEVICE, loss_fn)
+    metrics = evaluate(model, dev_loader_mpnet, DEVICE)
+
+    history_mpnet_attn['train_loss'].append(tr_loss)
+    history_mpnet_attn['val_mae'].append(metrics['mae'])
+    history_mpnet_attn['val_rmse'].append(metrics['rmse'])
+    history_mpnet_attn['val_r2'].append(metrics['r2'])
+
+    print(f"[MPNet-Attn] Ep {epoch:02d}/{EPOCHS_TF} | Loss: {tr_loss:.4f} | MAE: {metrics['mae']:.4f} | RMSE: {metrics['rmse']:.4f} | R²: {metrics['r2']:.4f}")
+
+    if metrics['mse'] < best_val_loss:
+        best_val_loss = metrics['mse']; best_epoch = epoch; no_impr = 0
+        torch.save(model.state_dict(), SAVE_NAME)
+        print(f"  ✅ Saved (epoch {epoch})")
+    else:
+        no_impr += 1
+        if no_impr >= patience:
+            print(f"  Early stopping epoch {epoch}"); break
+
+print(f"Best epoch: {best_epoch} | Best MSE: {best_val_loss:.4f}")
+
+# ── CELL: Train MPNet + Attn ──────────────────────────────────────────────────
+
+EPOCHS_TF  = 35
+LR_TF      = 1e-5
+SAVE_NAME  = "best_mpnet_attn.pt"
+
+model      = model_mpnet_attn
+optimizer  = optim.AdamW(
+    [{'params': model.encoder.parameters(),    'lr': LR_TF},
+     {'params': model.token_attn.parameters(), 'lr': LR_TF * 10},
+     {'params': model.head.parameters(),       'lr': LR_TF * 10}],
+    weight_decay=1e-2
+)
+total_steps = len(train_loader_mpnet) * EPOCHS_TF
+scheduler   = get_cosine_schedule_with_warmup(optimizer, int(total_steps * 0.1), total_steps)
+loss_fn     = nn.HuberLoss(delta=3.0)
+
+history_mpnet_attn = {'train_loss': [], 'val_mae': [], 'val_rmse': [], 'val_r2': []}
+best_val_loss      = float('inf')
+best_epoch         = -1
+patience, no_impr  = 7, 0
+
+for epoch in range(1, EPOCHS_TF + 1):
+    tr_loss = train_one_epoch(model, train_loader_mpnet, optimizer, scheduler, DEVICE, loss_fn)
+    metrics = evaluate(model, dev_loader_mpnet, DEVICE)
+
+    history_mpnet_attn['train_loss'].append(tr_loss)
+    history_mpnet_attn['val_mae'].append(metrics['mae'])
+    history_mpnet_attn['val_rmse'].append(metrics['rmse'])
+    history_mpnet_attn['val_r2'].append(metrics['r2'])
+
+    print(f"[MPNet-Attn] Ep {epoch:02d}/{EPOCHS_TF} | Loss: {tr_loss:.4f} | MAE: {metrics['mae']:.4f} | RMSE: {metrics['rmse']:.4f} | R²: {metrics['r2']:.4f}")
+
+    if metrics['mse'] < best_val_loss:
+        best_val_loss = metrics['mse']; best_epoch = epoch; no_impr = 0
+        torch.save(model.state_dict(), SAVE_NAME)
+        print(f"  ✅ Saved (epoch {epoch})")
+    else:
+        no_impr += 1
+        if no_impr >= patience:
+            print(f"  Early stopping epoch {epoch}"); break
+
+print(f"Best epoch: {best_epoch} | Best MSE: {best_val_loss:.4f}")
+
+# ── CELL: Train MPNet + Linear ────────────────────────────────────────────────
+
+EPOCHS_TF  = 20
+LR_TF      = 1e-5
+SAVE_NAME  = "best_mpnet_linear.pt"
+
+model      = model_mpnet_linear
+optimizer  = optim.AdamW(
+    [{'params': model.encoder.parameters(), 'lr': LR_TF},
+     {'params': model.head.parameters(),    'lr': LR_TF * 10}],
+    weight_decay=1e-2
+)
+total_steps = len(train_loader_mpnet) * EPOCHS_TF
+scheduler   = get_cosine_schedule_with_warmup(optimizer, int(total_steps * 0.1), total_steps)
+loss_fn     = nn.HuberLoss(delta=3.0)
+
+history_mpnet_linear = {'train_loss': [], 'val_mae': [], 'val_rmse': [], 'val_r2': []}
+best_val_loss        = float('inf')
+best_epoch           = -1
+patience, no_impr    = 7, 0
+
+for epoch in range(1, EPOCHS_TF + 1):
+    tr_loss = train_one_epoch(model, train_loader_mpnet, optimizer, scheduler, DEVICE, loss_fn)
+    metrics = evaluate(model, dev_loader_mpnet, DEVICE)
+
+    history_mpnet_linear['train_loss'].append(tr_loss)
+    history_mpnet_linear['val_mae'].append(metrics['mae'])
+    history_mpnet_linear['val_rmse'].append(metrics['rmse'])
+    history_mpnet_linear['val_r2'].append(metrics['r2'])
+
+    print(f"[MPNet-Lin] Ep {epoch:02d}/{EPOCHS_TF} | Loss: {tr_loss:.4f} | MAE: {metrics['mae']:.4f} | RMSE: {metrics['rmse']:.4f} | R²: {metrics['r2']:.4f}")
+
+    if metrics['mse'] < best_val_loss:
+        best_val_loss = metrics['mse']; best_epoch = epoch; no_impr = 0
+        torch.save(model.state_dict(), SAVE_NAME)
+        print(f"  ✅ Saved (epoch {epoch})")
+    else:
+        no_impr += 1
+        if no_impr >= patience:
+            print(f"  Early stopping epoch {epoch}"); break
+
+print(f"Best epoch: {best_epoch} | Best MSE: {best_val_loss:.4f}")
+
+# ── CELL: Train MPNet + Linear ────────────────────────────────────────────────
+
+EPOCHS_TF  = 30
+LR_TF      = 2e-5
+SAVE_NAME  = "best_mpnet_linear.pt"
+
+model      = model_mpnet_linear
+optimizer  = optim.AdamW(
+    [{'params': model.encoder.parameters(), 'lr': LR_TF},
+     {'params': model.head.parameters(),    'lr': LR_TF * 10}],
+    weight_decay=1e-2
+)
+total_steps = len(train_loader_mpnet) * EPOCHS_TF
+scheduler   = get_cosine_schedule_with_warmup(optimizer, int(total_steps * 0.1), total_steps)
+loss_fn     = nn.HuberLoss(delta=3.0)
+
+history_mpnet_linear = {'train_loss': [], 'val_mae': [], 'val_rmse': [], 'val_r2': []}
+best_val_loss        = float('inf')
+best_epoch           = -1
+patience, no_impr    = 7, 0
+
+for epoch in range(1, EPOCHS_TF + 1):
+    tr_loss = train_one_epoch(model, train_loader_mpnet, optimizer, scheduler, DEVICE, loss_fn)
+    metrics = evaluate(model, dev_loader_mpnet, DEVICE)
+
+    history_mpnet_linear['train_loss'].append(tr_loss)
+    history_mpnet_linear['val_mae'].append(metrics['mae'])
+    history_mpnet_linear['val_rmse'].append(metrics['rmse'])
+    history_mpnet_linear['val_r2'].append(metrics['r2'])
+
+    print(f"[MPNet-Lin] Ep {epoch:02d}/{EPOCHS_TF} | Loss: {tr_loss:.4f} | MAE: {metrics['mae']:.4f} | RMSE: {metrics['rmse']:.4f} | R²: {metrics['r2']:.4f}")
+
+    if metrics['mse'] < best_val_loss:
+        best_val_loss = metrics['mse']; best_epoch = epoch; no_impr = 0
+        torch.save(model.state_dict(), SAVE_NAME)
+        print(f"  ✅ Saved (epoch {epoch})")
+    else:
+        no_impr += 1
+        if no_impr >= patience:
+            print(f"  Early stopping epoch {epoch}"); break
+
+print(f"Best epoch: {best_epoch} | Best MSE: {best_val_loss:.4f}")
+
+# ── CELL: Train MPNet + Linear ────────────────────────────────────────────────
+
+EPOCHS_TF  = 40
+LR_TF      = 2e-5
+SAVE_NAME  = "best_mpnet_linear.pt"
+
+model      = model_mpnet_linear
+optimizer  = optim.AdamW(
+    [{'params': model.encoder.parameters(), 'lr': LR_TF},
+     {'params': model.head.parameters(),    'lr': LR_TF * 10}],
+    weight_decay=1e-2
+)
+total_steps = len(train_loader_mpnet) * EPOCHS_TF
+scheduler   = get_cosine_schedule_with_warmup(optimizer, int(total_steps * 0.1), total_steps)
+loss_fn     = nn.HuberLoss(delta=3.0)
+
+history_mpnet_linear = {'train_loss': [], 'val_mae': [], 'val_rmse': [], 'val_r2': []}
+best_val_loss        = float('inf')
+best_epoch           = -1
+patience, no_impr    = 7, 0
+
+for epoch in range(1, EPOCHS_TF + 1):
+    tr_loss = train_one_epoch(model, train_loader_mpnet, optimizer, scheduler, DEVICE, loss_fn)
+    metrics = evaluate(model, dev_loader_mpnet, DEVICE)
+
+    history_mpnet_linear['train_loss'].append(tr_loss)
+    history_mpnet_linear['val_mae'].append(metrics['mae'])
+    history_mpnet_linear['val_rmse'].append(metrics['rmse'])
+    history_mpnet_linear['val_r2'].append(metrics['r2'])
+
+    print(f"[MPNet-Lin] Ep {epoch:02d}/{EPOCHS_TF} | Loss: {tr_loss:.4f} | MAE: {metrics['mae']:.4f} | RMSE: {metrics['rmse']:.4f} | R²: {metrics['r2']:.4f}")
+
+    if metrics['mse'] < best_val_loss:
+        best_val_loss = metrics['mse']; best_epoch = epoch; no_impr = 0
+        torch.save(model.state_dict(), SAVE_NAME)
+        print(f"  ✅ Saved (epoch {epoch})")
+    else:
+        no_impr += 1
+        if no_impr >= patience:
+            print(f"  Early stopping epoch {epoch}"); break
+
+print(f"Best epoch: {best_epoch} | Best MSE: {best_val_loss:.4f}")
+
+# ── CELL: XGBoost on Frozen BERT Embeddings ───────────────────────────────────
+
+import joblib
+from xgboost import XGBRegressor
+from transformers import AutoModel
+
+@torch.no_grad()
+def extract_cls_embeddings(loader, model_name, device):
+    encoder = AutoModel.from_pretrained(model_name).to(device)
+    encoder.eval()
+    embs, labels = [], []
+    for batch in loader:
+        ids  = batch['input_ids'].to(device)
+        mask = batch['attention_mask'].to(device)
+        out  = encoder(input_ids=ids, attention_mask=mask)
+        cls  = out.last_hidden_state[:, 0, :].cpu().numpy()
+        nv   = batch['nv_features'].numpy()
+        embs.append(np.hstack([cls, nv]))
+        labels.append(batch['labels'].numpy())
+    del encoder
+    return np.concatenate(embs), np.concatenate(labels)
+
+print("Extracting BERT embeddings...")
+X_train_xgb_bert, y_train_xgb = extract_cls_embeddings(train_loader_bert, "bert-base-uncased", DEVICE)
+X_dev_xgb_bert,   y_dev_xgb   = extract_cls_embeddings(dev_loader_bert,   "bert-base-uncased", DEVICE)
+print(f"Train: {X_train_xgb_bert.shape} | Dev: {X_dev_xgb_bert.shape}")
+
+xgb_bert = XGBRegressor(
+    n_estimators=300, max_depth=4, learning_rate=0.05,
+    subsample=0.8, colsample_bytree=0.8,
+    reg_alpha=1.0, reg_lambda=2.0,
+    random_state=SEED, n_jobs=-1
+)
+xgb_bert.fit(X_train_xgb_bert, y_train_xgb,
+             eval_set=[(X_dev_xgb_bert, y_dev_xgb)], verbose=50)
+
+preds = np.clip(xgb_bert.predict(X_dev_xgb_bert), 0, 27)
+print(f"\n[XGB-BERT] MAE: {mean_absolute_error(y_dev_xgb, preds):.4f} | "
+      f"RMSE: {mean_squared_error(y_dev_xgb, preds)**0.5:.4f} | "
+      f"R²: {r2_score(y_dev_xgb, preds):.4f}")
+
+joblib.dump(xgb_bert, "best_xgb_bert.pkl")
+print("Saved: best_xgb_bert.pkl")
+
+# ── CELL: XGBoost on Frozen MPNet Embeddings ──────────────────────────────────
+
+print("Extracting MPNet embeddings...")
+X_train_xgb_mpnet, y_train_xgb = extract_cls_embeddings(train_loader_mpnet, "sentence-transformers/all-mpnet-base-v2", DEVICE)
+X_dev_xgb_mpnet,   y_dev_xgb   = extract_cls_embeddings(dev_loader_mpnet,   "sentence-transformers/all-mpnet-base-v2", DEVICE)
+print(f"Train: {X_train_xgb_mpnet.shape} | Dev: {X_dev_xgb_mpnet.shape}")
+
+xgb_mpnet = XGBRegressor(
+    n_estimators=300, max_depth=4, learning_rate=0.05,
+    subsample=0.8, colsample_bytree=0.8,
+    reg_alpha=1.0, reg_lambda=2.0,
+    random_state=SEED, n_jobs=-1
+)
+xgb_mpnet.fit(X_train_xgb_mpnet, y_train_xgb,
+              eval_set=[(X_dev_xgb_mpnet, y_dev_xgb)], verbose=50)
+
+preds = np.clip(xgb_mpnet.predict(X_dev_xgb_mpnet), 0, 27)
+print(f"\n[XGB-MPNet] MAE: {mean_absolute_error(y_dev_xgb, preds):.4f} | "
+      f"RMSE: {mean_squared_error(y_dev_xgb, preds)**0.5:.4f} | "
+      f"R²: {r2_score(y_dev_xgb, preds):.4f}")
+
+joblib.dump(xgb_mpnet, "best_xgb_mpnet.pkl")
+print("Saved: best_xgb_mpnet.pkl")
+
+# ── CELL: Train MiniLM + MLP ──────────────────────────────────────────────────
+
+from transformers import get_cosine_schedule_with_warmup
+import torch.optim as optim
+
+EPOCHS_TF  = 20
+LR_TF      = 2e-5
+SAVE_NAME  = "best_minilm_mlp.pt"
+
+model      = model_minilm_mlp
+optimizer  = optim.AdamW(
+    [{'params': model.encoder.parameters(), 'lr': LR_TF},
+     {'params': model.head.parameters(),    'lr': LR_TF * 10}],
+    weight_decay=1e-2
+)
+total_steps = len(train_loader_minilm) * EPOCHS_TF
+scheduler   = get_cosine_schedule_with_warmup(optimizer, int(total_steps * 0.1), total_steps)
+loss_fn     = nn.HuberLoss(delta=3.0)
+
+history_minilm_mlp = {'train_loss': [], 'val_mae': [], 'val_rmse': [], 'val_r2': []}
+best_val_loss      = float('inf')
+best_epoch         = -1
+patience, no_impr  = 7, 0
+
+for epoch in range(1, EPOCHS_TF + 1):
+    tr_loss = train_one_epoch(model, train_loader_minilm, optimizer, scheduler, DEVICE, loss_fn)
+    metrics = evaluate(model, dev_loader_minilm, DEVICE)
+
+    history_minilm_mlp['train_loss'].append(tr_loss)
+    history_minilm_mlp['val_mae'].append(metrics['mae'])
+    history_minilm_mlp['val_rmse'].append(metrics['rmse'])
+    history_minilm_mlp['val_r2'].append(metrics['r2'])
+
+    print(f"[MiniLM-MLP] Ep {epoch:02d}/{EPOCHS_TF} | Loss: {tr_loss:.4f} | MAE: {metrics['mae']:.4f} | RMSE: {metrics['rmse']:.4f} | R²: {metrics['r2']:.4f}")
+
+    if metrics['mse'] < best_val_loss:
+        best_val_loss = metrics['mse']; best_epoch = epoch; no_impr = 0
+        torch.save(model.state_dict(), SAVE_NAME)
+        print(f"  ✅ Saved (epoch {epoch})")
+    else:
+        no_impr += 1
+        if no_impr >= patience:
+            print(f"  Early stopping epoch {epoch}"); break
+
+print(f"Best epoch: {best_epoch} | Best MSE: {best_val_loss:.4f}")
+
+# ── CELL: Train MiniLM + Attn ─────────────────────────────────────────────────
+
+EPOCHS_TF  = 20
+LR_TF      = 2e-5
+SAVE_NAME  = "best_minilm_attn.pt"
+
+model      = model_minilm_attn
+optimizer  = optim.AdamW(
+    [{'params': model.encoder.parameters(),    'lr': LR_TF},
+     {'params': model.token_attn.parameters(), 'lr': LR_TF * 10},
+     {'params': model.head.parameters(),       'lr': LR_TF * 10}],
+    weight_decay=1e-2
+)
+total_steps = len(train_loader_minilm) * EPOCHS_TF
+scheduler   = get_cosine_schedule_with_warmup(optimizer, int(total_steps * 0.1), total_steps)
+loss_fn     = nn.HuberLoss(delta=3.0)
+
+history_minilm_attn = {'train_loss': [], 'val_mae': [], 'val_rmse': [], 'val_r2': []}
+best_val_loss       = float('inf')
+best_epoch          = -1
+patience, no_impr   = 7, 0
+
+for epoch in range(1, EPOCHS_TF + 1):
+    tr_loss = train_one_epoch(model, train_loader_minilm, optimizer, scheduler, DEVICE, loss_fn)
+    metrics = evaluate(model, dev_loader_minilm, DEVICE)
+
+    history_minilm_attn['train_loss'].append(tr_loss)
+    history_minilm_attn['val_mae'].append(metrics['mae'])
+    history_minilm_attn['val_rmse'].append(metrics['rmse'])
+    history_minilm_attn['val_r2'].append(metrics['r2'])
+
+    print(f"[MiniLM-Attn] Ep {epoch:02d}/{EPOCHS_TF} | Loss: {tr_loss:.4f} | MAE: {metrics['mae']:.4f} | RMSE: {metrics['rmse']:.4f} | R²: {metrics['r2']:.4f}")
+
+    if metrics['mse'] < best_val_loss:
+        best_val_loss = metrics['mse']; best_epoch = epoch; no_impr = 0
+        torch.save(model.state_dict(), SAVE_NAME)
+        print(f"  ✅ Saved (epoch {epoch})")
+    else:
+        no_impr += 1
+        if no_impr >= patience:
+            print(f"  Early stopping epoch {epoch}"); break
+
+print(f"Best epoch: {best_epoch} | Best MSE: {best_val_loss:.4f}")
+
+# ── CELL: Train MiniLM + Linear ───────────────────────────────────────────────
+
+EPOCHS_TF  = 20
+LR_TF      = 2e-5
+SAVE_NAME  = "best_minilm_linear.pt"
+
+model      = model_minilm_linear
+optimizer  = optim.AdamW(
+    [{'params': model.encoder.parameters(), 'lr': LR_TF},
+     {'params': model.head.parameters(),    'lr': LR_TF * 10}],
+    weight_decay=1e-2
+)
+total_steps = len(train_loader_minilm) * EPOCHS_TF
+scheduler   = get_cosine_schedule_with_warmup(optimizer, int(total_steps * 0.1), total_steps)
+loss_fn     = nn.HuberLoss(delta=3.0)
+
+history_minilm_linear = {'train_loss': [], 'val_mae': [], 'val_rmse': [], 'val_r2': []}
+best_val_loss         = float('inf')
+best_epoch            = -1
+patience, no_impr     = 7, 0
+
+for epoch in range(1, EPOCHS_TF + 1):
+    tr_loss = train_one_epoch(model, train_loader_minilm, optimizer, scheduler, DEVICE, loss_fn)
+    metrics = evaluate(model, dev_loader_minilm, DEVICE)
+
+    history_minilm_linear['train_loss'].append(tr_loss)
+    history_minilm_linear['val_mae'].append(metrics['mae'])
+    history_minilm_linear['val_rmse'].append(metrics['rmse'])
+    history_minilm_linear['val_r2'].append(metrics['r2'])
+
+    print(f"[MiniLM-Lin] Ep {epoch:02d}/{EPOCHS_TF} | Loss: {tr_loss:.4f} | MAE: {metrics['mae']:.4f} | RMSE: {metrics['rmse']:.4f} | R²: {metrics['r2']:.4f}")
+
+    if metrics['mse'] < best_val_loss:
+        best_val_loss = metrics['mse']; best_epoch = epoch; no_impr = 0
+        torch.save(model.state_dict(), SAVE_NAME)
+        print(f"  ✅ Saved (epoch {epoch})")
+    else:
+        no_impr += 1
+        if no_impr >= patience:
+            print(f"  Early stopping epoch {epoch}"); break
+
+print(f"Best epoch: {best_epoch} | Best MSE: {best_val_loss:.4f}")
+
+# ── CELL: Plot & Save All Histories ──────────────────────────────────────────
+
+import matplotlib.pyplot as plt
+import pandas as pd
+
+HISTORIES = {
+    'BERT-MLP':      history_bert_mlp,
+    'BERT-Attn':     history_bert_attn,
+    'BERT-Linear':   history_bert_linear,
+    'MPNet-MLP':     history_mpnet_mlp,
+    'MPNet-Attn':    history_mpnet_attn,
+    'MPNet-Linear':  history_mpnet_linear,
+    'MiniLM-MLP':    history_minilm_mlp,
+    'MiniLM-Attn':   history_minilm_attn,
+    'MiniLM-Linear': history_minilm_linear,
+}
+
+for name, h in HISTORIES.items():
+    fname = f"history_{name.lower().replace('-','_')}.csv"
+    pd.DataFrame(h).assign(epoch=range(1, len(h['train_loss']) + 1)).to_csv(fname, index=False)
+    print(f"Saved: {fname}")
+
+metrics_keys = ['train_loss', 'val_mae', 'val_rmse', 'val_r2']
+titles       = ['Train Loss (Huber)', 'Val MAE', 'Val RMSE', 'Val R²']
+colors       = ['steelblue','cornflowerblue','lightblue',
+                'darkorange','sandybrown','moccasin',
+                'green','mediumseagreen','lightgreen']
+
+fig, axes = plt.subplots(2, 2, figsize=(20, 12))
+for ax, mkey, title in zip(axes.flatten(), metrics_keys, titles):
+    for (name, h), color in zip(HISTORIES.items(), colors):
+        if len(h[mkey]) > 0:
+            ax.plot(h[mkey], label=name, color=color, marker='o', markersize=3, alpha=0.85)
+    ax.set_title(title, fontsize=13)
+    ax.set_xlabel('Epoch')
+    ax.legend(fontsize=7)
+    ax.grid(True, linestyle='--', alpha=0.5)
+
+plt.suptitle('BERT & MPNet & MiniLM — Training History Comparison', fontsize=15)
+plt.tight_layout()
+plt.savefig('history_all_transformer.png', dpi=150, bbox_inches='tight')
+plt.show()
+print("Saved: history_all_transformer.png")
+
+# ── CELL: Download ────────────────────────────────────────────────────────────
+
+from google.colab import files
+import os
+
+to_download = [
+    "best_bert_mlp.pt",    "best_bert_attn.pt",    "best_bert_linear.pt",
+    "best_mpnet_mlp.pt",   "best_mpnet_attn.pt",   "best_mpnet_linear.pt",
+    "best_minilm_mlp.pt",  "best_minilm_attn.pt",  "best_minilm_linear.pt",
+    "best_xgb_bert.pkl",   "best_xgb_mpnet.pkl",
+    "history_bert_mlp.csv",    "history_bert_attn.csv",    "history_bert_linear.csv",
+    "history_mpnet_mlp.csv",   "history_mpnet_attn.csv",   "history_mpnet_linear.csv",
+    "history_minilm_mlp.csv",  "history_minilm_attn.csv",  "history_minilm_linear.csv",
+    "history_all_transformer.png",
+]
+
+for f in to_download:
+    if os.path.exists(f):
+        files.download(f)
+        print(f"⬇️  {f}")
+    else:
+        print(f"Not found: {f}")
+
+# ── CELL: Setup Multi-Output PHQ8 Targets ────────────────────────────────────
+
+PHQ8_COLS = ['PHQ8_1_NoInterest', 'PHQ8_2_Depressed', 'PHQ8_3_Sleep',
+             'PHQ8_4_Tired', 'PHQ8_5_Appetite', 'PHQ8_6_Failure',
+             'PHQ8_7_Concentration', 'PHQ8_8_Psychomotor', 'PHQ8_Score']
+N_TARGETS = len(PHQ8_COLS)  # 9
+
+# Merge PHQ8 item columns dari label_df ke df
+df_final = df.merge(
+    label_df[['Participant_ID'] + PHQ8_COLS],
+    on='Participant_ID',
+    how='inner',
+    suffixes=('', '_lbldf')
+)
+
+# Drop duplikat PHQ8_Score kalau ada (karena sudah ada di df)
+dup_cols = [c for c in df_final.columns if c.endswith('_lbldf')]
+df_final = df_final.drop(columns=dup_cols)
+
+train_df_final = df_final[df_final['split'] == 'train'].copy().reset_index(drop=True)
+dev_df_final   = df_final[df_final['split'] == 'dev'].copy().reset_index(drop=True)
+
+# Add text_bert to train_df_final and dev_df_final
+# Assuming train_df and dev_df (from earlier cells) already have 'text_bert'
+train_df_final['text_bert'] = train_df['text_bert']
+dev_df_final['text_bert'] = dev_df['text_bert']
+
+y_train_multi = train_df_final[PHQ8_COLS].values.astype(np.float32)  # (N_train, 9)
+y_dev_multi   = dev_df_final[PHQ8_COLS].values.astype(np.float32)    # (N_dev, 9)
+
+nv_train_final = extra_scaler.transform(train_df_final[ALL_EXTRA_COLS].fillna(0)).astype(np.float32)
+nv_dev_final   = extra_scaler.transform(dev_df_final[ALL_EXTRA_COLS].fillna(0)).astype(np.float32)
+
+print(f"Train: {len(train_df_final)} | Dev: {len(dev_df_final)}")
+print(f"y_train_multi shape: {y_train_multi.shape}")
+print(f"y_dev_multi shape:   {y_dev_multi.shape}")
+print(f"PHQ8 columns: {PHQ8_COLS}")
+
+# Sanity check nilai
+print(f"\nRange tiap target:")
+for col in PHQ8_COLS:
+    mn, mx = df_final[col].min(), df_final[col].max()
+    print(f"  {col:<30} min={mn} max={mx}")
+
+print(df.columns.tolist())
+print(label_df.columns.tolist())
+
+# ── CELL: Dataset Class Multi-Output ─────────────────────────────────────────
+
+from torch.utils.data import Dataset, DataLoader
+
+class MultiOutputDataset(Dataset):
+    def __init__(self, texts, labels, nv_features, tokenizer, max_len=MAX_LEN):
+        self.labels = labels       # (N, 9)
+        self.nv     = nv_features  # (N, NV_SIZE)
+        self.data   = []
+        for text in texts:
+            ids, mask = tokenize_head_tail(text, tokenizer, max_len)
+            self.data.append({
+                'input_ids':      torch.tensor(ids,  dtype=torch.long),
+                'attention_mask': torch.tensor(mask, dtype=torch.long),
+            })
+
+    def __len__(self):
+        return len(self.labels)
+
+    def __getitem__(self, idx):
+        return {
+            'input_ids':      self.data[idx]['input_ids'],
+            'attention_mask': self.data[idx]['attention_mask'],
+            'nv_features':    torch.tensor(self.nv[idx],     dtype=torch.float),
+            'labels':         torch.tensor(self.labels[idx], dtype=torch.float),  # (9,)
+        }
+
+print("MultiOutputDataset ready.")
+
+# ── CELL: Model Multi-Output MLPNet ──────────────────────────────────────────
+
+import torch.nn as nn
+from transformers import AutoModel
+
+class MultiOutputTransformer(nn.Module):
+    """
+    MPNet encoder + MLP head → 9 output:
+    PHQ8_1..PHQ8_8 (0-3) + PHQ8_Score (0-24)
+    """
+    def __init__(self, model_name, n_targets=9, nv_size=NV_SIZE, dropout=0.1):
+        super().__init__()
+        self.encoder = AutoModel.from_pretrained(model_name)
+        hidden       = self.encoder.config.hidden_size  # 768
+        self.dropout = nn.Dropout(dropout)
+        in_features  = hidden + nv_size
+
+        self.head = nn.Sequential(
+            nn.Linear(in_features, 256),
+            nn.LayerNorm(256),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(256, 64),
+            nn.GELU(),
+            nn.Linear(64, n_targets),  # (B, 9)
+        )
+
+    def forward(self, input_ids, attention_mask, nv_features):
+        out    = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
+        pooled = out.last_hidden_state[:, 0, :]  # CLS
+        pooled = self.dropout(pooled)
+        x      = torch.cat([pooled, nv_features], dim=-1)
+        return self.head(x)  # (B, 9)
+
+MPNET_NAME = "sentence-transformers/all-mpnet-base-v2"
+
+# Cek
+_dummy = MultiOutputTransformer(MPNET_NAME, N_TARGETS, NV_SIZE).to(DEVICE)
+print(f"Trainable params: {sum(p.numel() for p in _dummy.parameters() if p.requires_grad):,}")
+print(f"Output: {N_TARGETS} targets → {PHQ8_COLS}")
+del _dummy
+
+from transformers import get_cosine_schedule_with_warmup
+from sklearn.model_selection import KFold
+import torch.optim as optim
+import torch
+import torch.nn as nn
+import numpy as np
+
+EPOCHS_FINAL = 20
+LR_FINAL     = 2e-5
+PATIENCE     = 5
+N_FOLDS      = 5
+
+all_texts  = train_df_final['text_bert'].tolist() + dev_df_final['text_bert'].tolist()
+all_labels = np.concatenate([y_train_multi, y_dev_multi], axis=0)
+all_nv     = np.concatenate([nv_train_final, nv_dev_final], axis=0)
+
+kf = KFold(
+    n_splits=N_FOLDS,
+    shuffle=True,
+    random_state=SEED
+)
+
+oof_preds = np.zeros_like(all_labels)
+
+fold_val_maes = []
+
+global_best_mae = float("inf")
+global_best_fold = None
+global_best_epoch = None
+
+GLOBAL_MODEL_PATH = "best_global_model.pt"
+
+for fold, (train_idx, val_idx) in enumerate(kf.split(all_texts)):
+
+    print("\n" + "=" * 60)
+    print(
+        f"FOLD {fold+1}/{N_FOLDS} "
+        f"| train={len(train_idx)} "
+        f"| val={len(val_idx)}"
+    )
+    print("=" * 60)
+
+    g_fold = torch.Generator()
+    g_fold.manual_seed(SEED + fold)
+
+    train_loader = DataLoader(
+        MultiOutputDataset(
+            texts=[all_texts[i] for i in train_idx],
+            labels=all_labels[train_idx],
+            nv_features=all_nv[train_idx],
+            tokenizer=tokenizer_mpnet,
+        ),
+        batch_size=8,
+        shuffle=True,
+        generator=g_fold
+    )
+
+    val_loader = DataLoader(
+        MultiOutputDataset(
+            texts=[all_texts[i] for i in val_idx],
+            labels=all_labels[val_idx],
+            nv_features=all_nv[val_idx],
+            tokenizer=tokenizer_mpnet,
+        ),
+        batch_size=8,
+        shuffle=False
+    )
+
+    model = MultiOutputTransformer(
+        model_name=MPNET_NAME,
+        n_targets=N_TARGETS,
+        nv_size=NV_SIZE,
+        dropout=0.1,
+    ).to(DEVICE)
+
+    optimizer = optim.AdamW(
+        [
+            {
+                'params': model.encoder.parameters(),
+                'lr': LR_FINAL
+            },
+            {
+                'params': model.head.parameters(),
+                'lr': LR_FINAL * 10
+            }
+        ],
+        weight_decay=1e-2
+    )
+
+    total_steps = len(train_loader) * EPOCHS_FINAL
+
+    scheduler = get_cosine_schedule_with_warmup(
+        optimizer,
+        int(total_steps * 0.1),
+        total_steps
+    )
+
+    loss_fn = nn.HuberLoss(delta=3.0)
+
+    best_fold_mae = float("inf")
+    best_fold_state = None
+
+    patience_counter = 0
+
+    for epoch in range(EPOCHS_FINAL):
+
+        model.train()
+
+        train_loss = 0.0
+
+        for batch in train_loader:
+
+            ids  = batch["input_ids"].to(DEVICE)
+            mask = batch["attention_mask"].to(DEVICE)
+            nv   = batch["nv_features"].to(DEVICE)
+            y    = batch["labels"].to(DEVICE)
+
+            optimizer.zero_grad()
+
+            pred = model(ids, mask, nv)
+
+            loss = loss_fn(pred, y)
+
+            loss.backward()
+
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(),
+                1.0
+            )
+
+            optimizer.step()
+            scheduler.step()
+
+            train_loss += loss.item()
+
+        model.eval()
+
+        val_preds = []
+        val_true  = []
+
+        with torch.no_grad():
+
+            for batch in val_loader:
+
+                ids  = batch["input_ids"].to(DEVICE)
+                mask = batch["attention_mask"].to(DEVICE)
+                nv   = batch["nv_features"].to(DEVICE)
+
+                pred = model(
+                    ids,
+                    mask,
+                    nv
+                ).cpu().numpy()
+
+                val_preds.append(pred)
+                val_true.append(batch["labels"].numpy())
+
+        val_preds = np.concatenate(val_preds)
+        val_true  = np.concatenate(val_true)
+
+        val_preds = np.clip(val_preds, 0, 27)
+
+        val_mae = mean_absolute_error(
+            val_true,
+            val_preds
+        )
+
+        print(
+            f"Epoch {epoch+1:02d}/{EPOCHS_FINAL} "
+            f"| Loss {train_loss/len(train_loader):.4f} "
+            f"| MAE {val_mae:.4f}"
+        )
+
+        if val_mae < best_fold_mae:
+
+            best_fold_mae = val_mae
+
+            best_fold_state = {
+                k: v.cpu().clone()
+                for k, v in model.state_dict().items()
+            }
+
+            patience_counter = 0
+
+            if val_mae < global_best_mae:
+
+                global_best_mae = val_mae
+                global_best_fold = fold + 1
+                global_best_epoch = epoch + 1
+
+                torch.save(
+                    model.state_dict(),
+                    GLOBAL_MODEL_PATH
+                )
+
+                print(
+                    f"🔥 NEW GLOBAL BEST "
+                    f"| Fold {fold+1} "
+                    f"| Epoch {epoch+1} "
+                    f"| MAE {val_mae:.4f}"
+                )
+
+        else:
+
+            patience_counter += 1
+
+            if patience_counter >= PATIENCE:
+
+                print(
+                    f"Early stopping "
+                    f"(epoch {epoch+1})"
+                )
+
+                break
+
+    model.load_state_dict(best_fold_state)
+
+    model.eval()
+
+    fold_preds = []
+
+    with torch.no_grad():
+
+        for batch in val_loader:
+
+            ids  = batch["input_ids"].to(DEVICE)
+            mask = batch["attention_mask"].to(DEVICE)
+            nv   = batch["nv_features"].to(DEVICE)
+
+            pred = model(
+                ids,
+                mask,
+                nv
+            ).cpu().numpy()
+
+            fold_preds.append(pred)
+
+    fold_preds = np.clip(
+        np.concatenate(fold_preds),
+        0,
+        27
+    )
+
+    oof_preds[val_idx] = fold_preds
+
+    fold_val_maes.append(best_fold_mae)
+
+    print(
+        f"Fold {fold+1} Best MAE: "
+        f"{best_fold_mae:.4f}"
+    )
+
+print("\n" + "=" * 60)
+print("KFold Finished")
+print("=" * 60)
+
+print(
+    f"OOF MAE = "
+    f"{np.mean(fold_val_maes):.4f} ± "
+    f"{np.std(fold_val_maes):.4f}"
+)
+
+print(
+    f"Global Best MAE : "
+    f"{global_best_mae:.4f}"
+)
+
+print(
+    f"Global Best Fold: "
+    f"{global_best_fold}"
+)
+
+print(
+    f"Global Best Epoch: "
+    f"{global_best_epoch}"
+)
+
+print(
+    f"Saved Model: "
+    f"{GLOBAL_MODEL_PATH}"
+)
+
+# ── CELL: Ensemble Eval — Average 5 Fold Predictions ─────────────────────────
+
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+
+# oof_preds sudah berisi averaged prediction dari tiap fold di posisinya masing2
+oof_labels = all_labels  # (N_all, 9)
+
+print(f"{'Target':<15} {'MAE':>8} {'RMSE':>8} {'R²':>8}")
+print("-" * 42)
+
+results_per_target = []
+for i, col in enumerate(PHQ8_COLS):
+    preds  = oof_preds[:, i]
+    labels = oof_labels[:, i]
+    mae    = mean_absolute_error(labels, preds)
+    rmse   = mean_squared_error(labels, preds) ** 0.5
+    r2     = r2_score(labels, preds)
+    results_per_target.append({'target': col, 'mae': mae, 'rmse': rmse, 'r2': r2})
+    print(f"{col:<15} {mae:>8.4f} {rmse:>8.4f} {r2:>8.4f}")
+
+print("-" * 42)
+overall_mae  = mean_absolute_error(oof_labels, oof_preds)
+overall_rmse = mean_squared_error(oof_labels, oof_preds) ** 0.5
+print(f"{'OVERALL':<15} {overall_mae:>8.4f} {overall_rmse:>8.4f}")
+
+# Save results
+import pandas as pd
+pd.DataFrame(results_per_target).to_csv("final_model_results.csv", index=False)
+print("\nSaved: final_model_results.csv")
